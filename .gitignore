@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.DS_Store
+.cache/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.png
+*.jpg
+*.jpeg
+*.wav
+*.mov
+*.mp4
+*.webm
+*.jsonl
+*.log

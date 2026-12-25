@@ -1,0 +1,1052 @@
+#!/usr/bin/env python3
+"""Comprehensive unit and read-only / local-loopback integration test suite for real-user-audit.
+
+Runs strictly inside TemporaryDirectory():
+- ZERO physical macOS HID mouse/keyboard events
+- ZERO user GUI app launches
+- ZERO mutations to user Chrome profiles or iOS Simulators
+"""
+
+from __future__ import annotations
+
+import binascii
+import http.server
+import itertools
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import wave
+import zipfile
+import zlib
+from pathlib import Path
+from unittest import mock
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import audit_core as ac  # noqa: E402
+import desktop_cu as dcu  # noqa: E402
+import export_oracles as eo  # noqa: E402
+import interaction_matrix as im  # noqa: E402
+import ios_cu as icu  # noqa: E402
+import web_cu as wcu  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Minimal Pure-Python Binary File Generators for Export Oracle Tests
+# ---------------------------------------------------------------------------
+
+
+def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+    crc = binascii.crc32(ctype + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+
+def _write_test_png(path: Path, *, width: int = 8, height: int = 8, rgba: bool = True, transparent_bg: bool = False, stripe: bool = True) -> None:
+    color_type = 6 if rgba else 2
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # Filter None
+        for x in range(width):
+            is_fg = stripe and (2 <= x <= width - 3) and (2 <= y <= height - 3)
+            if rgba:
+                if is_fg:
+                    raw_rows.extend((220, 40, 80, 255))
+                elif transparent_bg:
+                    raw_rows.extend((0, 0, 0, 0))
+                else:
+                    raw_rows.extend((255, 255, 255, 255))
+            else:
+                raw_rows.extend((220, 40, 80) if is_fg else (255, 255, 255))
+    idat = zlib.compress(bytes(raw_rows))
+    png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    path.write_bytes(png)
+
+
+def _write_minimal_jpeg(path: Path, *, width: int = 320, height: int = 240) -> None:
+    # Minimal valid SOI + SOF0 + EOI markers
+    sof0_payload = struct.pack(">BHHB", 8, height, width, 3) + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+    seg = b"\xff\xc0" + struct.pack(">H", len(sof0_payload) + 2) + sof0_payload
+    path.write_bytes(b"\xff\xd8" + seg + b"\xff\xd9")
+
+
+def _write_minimal_pdf(path: Path, *, pages: int = 2, text: str = "Quarterly Audit Export") -> None:
+    comp = zlib.compress(f"BT /F1 12 Tf ({text}) Tj ET".encode("latin1"))
+    page_objs = "\n".join(f"{i + 1} 0 obj << /Type /Page >> endobj" for i in range(pages))
+    body = (
+        b"%PDF-1.4\n"
+        + page_objs.encode("latin1")
+        + b"\n99 0 obj << /Filter /FlateDecode >>\nstream\n"
+        + comp
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    path.write_bytes(body)
+
+
+def _write_pcm16_wav(path: Path, *, duration_s: float = 0.25, amplitude: float = 0.25) -> None:
+    sr = 48000
+    n = int(round(duration_s * sr))
+    buf = bytearray()
+    for i in range(n):
+        v = amplitude * math.sin(2.0 * math.pi * 440.0 * (i / sr)) if amplitude > 0 else 0.0
+        s16 = max(-32768, min(32767, int(round(v * 32767.0))))
+        p = struct.pack("<h", s16)
+        buf.extend(p)
+        buf.extend(p)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(buf))
+
+
+def _sample_inventory() -> dict:
+    return {
+        "app": {"name": "Export Studio", "platform": "web", "target": "http://127.0.0.1:4173"},
+        "surfaces": [{"id": "main", "title": "Main"}],
+        "controls": [
+            {
+                "id": "export.format",
+                "surface_id": "main",
+                "group_id": "export_panel",
+                "kind": "segmented",
+                "high_risk": True,
+                "locator": {"selector": "#format"},
+                "values": ["png", "jpeg", "csv"],
+                "default_value": "png",
+                "oracle_basis": "Source rule",
+                "effects": {
+                    "display": {"by_value": {"png": "PNG badge shown", "jpeg": "JPEG badge shown", "csv": "CSV table shown"}},
+                    "export": {
+                        "by_value": {
+                            "png": {"format": "png", "width": 64, "height": 64},
+                            "jpeg": {"format": "jpeg", "has_alpha": False},
+                            "csv": {"format": "csv", "required_columns": ["id", "status"]},
+                        }
+                    },
+                },
+            },
+            {
+                "id": "export.transparent",
+                "surface_id": "main",
+                "group_id": "export_panel",
+                "kind": "toggle",
+                "locator": {"selector": "#transparent"},
+                "values": [False, True],
+                "default_value": False,
+                "oracle_basis": "Source rule",
+                "effects": {
+                    "display": {"by_value": {"true": "Checkerboard visible", "false": "Solid white bg"}},
+                    "export": {"by_value": {"true": {"has_alpha": True, "expect_transparent_pixels": True}, "false": {"expect_transparent_pixels": False}}},
+                },
+            },
+            {
+                "id": "export.watermark",
+                "surface_id": "main",
+                "group_id": "export_panel",
+                "kind": "checkbox",
+                "locator": {"selector": "#watermark"},
+                "values": [False, True],
+                "default_value": False,
+                "oracle_basis": "Source rule",
+                "effects": {
+                    "display": {"by_value": {"true": "Watermark badge active", "false": "No watermark"}},
+                    "export": {"by_value": {"true": {"expect_non_uniform": True}, "false": {}}},
+                },
+            },
+            {
+                "id": "export.active_only",
+                "surface_id": "main",
+                "group_id": "export_panel",
+                "kind": "toggle",
+                "locator": {"selector": "#active-only"},
+                "values": [False, True],
+                "default_value": False,
+                "oracle_basis": "Source rule",
+                "effects": {
+                    "display": {"by_value": {"true": "Shows 2 active rows", "false": "Shows all 4 rows"}},
+                    "export": {"by_value": {"true": {"row_predicates": {"status": "active"}}, "false": {}}},
+                },
+            },
+            {
+                "id": "export.btn",
+                "surface_id": "main",
+                "group_id": "export_panel",
+                "kind": "export_trigger",
+                "locator": {"selector": "#export-btn"},
+                "values": ["trigger"],
+                "default_value": "trigger",
+                "oracle_basis": "Source rule",
+                "effects": {"display": "Download completed status"},
+            },
+            {
+                "id": "theme",
+                "surface_id": "main",
+                "global_mode": True,
+                "kind": "mode",
+                "values": ["light", "dark"],
+                "default_value": "light",
+                "oracle_basis": "UI contract",
+                "effects": {"display": "Theme applies cleanly"},
+            },
+        ],
+        "constraints": [
+            {
+                "id": "no-alpha-non-png",
+                "group_id": "export_panel",
+                "type": "disabled_when",
+                "when": {"export.format": ["jpeg", "csv"]},
+                "targets": ["export.transparent"],
+                "message": "Transparent toggle must be disabled for JPEG and CSV.",
+            },
+            {
+                "id": "exclude-jpeg-alpha",
+                "group_id": "export_panel",
+                "type": "excludes",
+                "when": {"export.format": "jpeg"},
+                "forbid": {"export.transparent": True},
+            },
+            {
+                "id": "exclude-csv-alpha",
+                "group_id": "export_panel",
+                "type": "excludes",
+                "when": {"export.format": "csv"},
+                "forbid": {"export.transparent": True},
+            },
+        ],
+        "combination_rules": [
+            {
+                "id": "csv-active-rows",
+                "when": {"export.format": "csv", "export.active_only": True},
+                "oracle_basis": "Source rule",
+                "expected_display": "Filtered CSV preview shows 2 active records",
+                "expected_export": {"format": "csv", "row_count": 2, "row_predicates": {"status": "active"}},
+            },
+            {
+                "id": "csv-all-rows",
+                "when": {"export.format": "csv", "export.active_only": False},
+                "oracle_basis": "Source rule",
+                "expected_export": {"format": "csv", "row_count": 4},
+            },
+        ],
+        "export_channels": [
+            {
+                "id": "main_export",
+                "group_id": "export_panel",
+                "high_risk": True,
+                "trigger_control_id": "export.btn",
+                "affector_control_ids": ["export.format", "export.transparent", "export.watermark", "export.active_only"],
+            }
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Audit Core Tests
+# ---------------------------------------------------------------------------
+
+
+class TestAuditCore(unittest.TestCase):
+    def test_unified_tree_diff_across_macos_web_and_ios(self) -> None:
+        # Web DOM+ARIA fixture
+        web_before = {
+            "nodes": [
+                {"id": 1, "role": "checkbox", "identifier": "transparent", "label": "Transparent", "checked": False, "enabled": True, "frame": {"x": 10, "y": 10, "w": 20, "h": 20}},
+                {"id": 2, "role": "status", "identifier": "status", "label": "Status", "text": "Ready", "enabled": True, "frame": {"x": 10, "y": 40, "w": 200, "h": 20}},
+            ]
+        }
+        web_after = {
+            "nodes": [
+                {"id": 1, "role": "checkbox", "identifier": "transparent", "label": "Transparent", "checked": True, "enabled": False, "frame": {"x": 10, "y": 10, "w": 20, "h": 20}},
+                {"id": 2, "role": "status", "identifier": "status", "label": "Status", "text": "Exported", "enabled": True, "frame": {"x": 10, "y": 40, "w": 200, "h": 20}},
+            ]
+        }
+        wdiff = ac.diff_ui_trees(web_before, web_after, platform="web")
+        self.assertTrue(wdiff["has_changes"])
+        self.assertEqual(wdiff["changed_count"], 2)
+        by_key = {c["key"]: c["changes"] for c in wdiff["changed"]}
+        self.assertEqual(by_key["id:checkbox:transparent"]["checked"], {"before": False, "after": True})
+        self.assertEqual(by_key["id:checkbox:transparent"]["enabled"], {"before": True, "after": False})
+        self.assertEqual(by_key["id:status:status"]["text"], {"before": "Ready", "after": "Exported"})
+
+        # iOS recursive XCUIElementSnapshot fixture
+        ios_before = {
+            "root": {
+                "identifier": "rootView",
+                "type": "group",
+                "children": [
+                    {"identifier": "exportToggle", "role": "toggle", "label": "Watermark", "value": "0", "isEnabled": True, "frame": {"x": 16, "y": 100, "w": 51, "h": 31}}
+                ],
+            }
+        }
+        ios_after = {
+            "root": {
+                "identifier": "rootView",
+                "type": "group",
+                "children": [
+                    {"identifier": "exportToggle", "role": "toggle", "label": "Watermark", "value": "1", "isEnabled": True, "frame": {"x": 16, "y": 100, "w": 51, "h": 31}},
+                    {"identifier": "doneBanner", "role": "text", "label": "Saved", "value": "Saved", "isEnabled": True, "frame": {"x": 16, "y": 200, "w": 120, "h": 24}},
+                ],
+            }
+        }
+        idiff = ac.diff_ui_trees(ios_before, ios_after, platform="ios")
+        self.assertEqual(idiff["added_count"], 1)
+        self.assertEqual(idiff["changed_count"], 1)
+
+    def test_ledger_integrity_and_blind_verification_sampling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            shot = tmp_dir / "shot.png"
+            _write_test_png(shot)
+            ledger = tmp_dir / "ledger.jsonl"
+
+            for i in range(1, 11):
+                ac.append_ledger_record(
+                    ledger,
+                    {
+                        "case_id": f"PAIR-{i:03d}",
+                        "platform": "web",
+                        "status": "pass",
+                        "diagnosis_basis": "Observed behavior",
+                        "oracle_basis": "Source rule",
+                        "expected_display": {"assertions": ["ok"]},
+                        "auditor_secret_rationale": "SHOULD_NOT_LEAK",
+                    },
+                    evidence_paths=[shot],
+                )
+            ac.append_ledger_record(
+                ledger,
+                {
+                    "case_id": "GUARD-011",
+                    "platform": "web",
+                    "status": "fail",
+                    "diagnosis_basis": "Measured difference",
+                    "oracle_basis": "Source rule",
+                    "expected_display": {"disabled_controls": ["export.transparent"]},
+                    "auditor_secret_rationale": "FAILED_BECAUSE_ENABLED",
+                },
+                evidence_paths=[shot],
+            )
+
+            ver = ac.verify_ledger_integrity(ledger)
+            self.assertTrue(ver["valid"])
+            self.assertEqual(ver["records"], 11)
+
+            sample = ac.select_blind_verification_sample(ledger, seed=42, pass_sample_rate=0.10)
+            self.assertEqual(sample["sampling_summary"]["non_pass_total"], 1)
+            self.assertEqual(sample["sampling_summary"]["sampled_pass_count"], 1)
+            self.assertEqual(sample["sampling_summary"]["blind_review_count"], 2)
+
+            # Assert ZERO verdict/rationale leakage in blind_packet
+            raw_blind = json.dumps(sample["blind_packet"])
+            self.assertNotIn("SHOULD_NOT_LEAK", raw_blind)
+            self.assertNotIn("FAILED_BECAUSE_ENABLED", raw_blind)
+            for c in sample["blind_packet"]["cases"]:
+                self.assertNotIn("status", c)
+                self.assertNotIn("diagnosis_basis", c)
+                self.assertIn("evidence_digests", c)
+
+    def test_wav_memory_and_crash_analyzers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            silent = Path(tmp) / "silent.wav"
+            tone = Path(tmp) / "tone.wav"
+            _write_pcm16_wav(silent, amplitude=0.0)
+            _write_pcm16_wav(tone, amplitude=0.3)
+            res = ac.analyze_wav_audio(silent, positive_control_wav=tone)
+            self.assertTrue(res["all_silent"])
+            self.assertTrue(res["silent_relative_to_control"])
+
+        mem = ac.evaluate_memory_guard(15 * ac.GIB, 2 * ac.GIB)
+        self.assertEqual(mem["decision"], "stop")
+        self.assertTrue(mem["should_stop"])
+
+
+# ---------------------------------------------------------------------------
+# 2. Interaction Matrix & Combinatorial Coverage Tests
+# ---------------------------------------------------------------------------
+
+
+class TestInteractionMatrix(unittest.TestCase):
+    def test_pairwise_100_percent_coverage_and_constraints(self) -> None:
+        inv = _sample_inventory()
+        val = im.validate_inventory(inv)
+        self.assertTrue(val["valid"], val["errors"])
+
+        mat = im.generate_matrix(inv, mode="standard", seed=42)
+        self.assertEqual(mat["summary"]["single_control_coverage_pct"], 100.0)
+        self.assertEqual(mat["summary"]["pairwise_coverage_pct"], 100.0)
+        self.assertGreaterEqual(mat["summary"]["conflict_guard_cases"], 3)
+        self.assertGreaterEqual(mat["summary"]["export_cases"], 5)
+
+        # Independently verify every valid 2-way pair in export_panel appears in non-guard cases
+        panel_ctrls = [c for c in inv["controls"] if c.get("group_id") == "export_panel" and c["kind"] != "export_trigger"]
+        panel_cases = [c for c in mat["cases"] if c["group_id"] == "export_panel" and c["category"] != "conflict_guard"]
+
+        for c1, c2 in itertools.combinations(panel_ctrls, 2):
+            for v1, v2 in itertools.product(c1["values"], c2["values"]):
+                pair = {c1["id"]: v1, c2["id"]: v2}
+                if not im.is_valid_assignment(pair, inv["constraints"]):
+                    # Confirm no valid-state case violates the constraint!
+                    for pc in panel_cases:
+                        self.assertFalse(
+                            pc["combination"].get(c1["id"]) == v1 and pc["combination"].get(c2["id"]) == v2,
+                            f"Invalid pair {pair} leaked into case {pc['case_id']}",
+                        )
+                else:
+                    found = any(
+                        pc["combination"].get(c1["id"]) == v1 and pc["combination"].get(c2["id"]) == v2
+                        for pc in panel_cases
+                    )
+                    self.assertTrue(found, f"Valid pairwise tuple {pair} missing from generated matrix!")
+
+        # Verify combination_rules populated CSV row_count=2 when active_only=True
+        csv_active_cases = [
+            c for c in panel_cases
+            if c["combination"].get("export.format") == "csv" and c["combination"].get("export.active_only") is True
+        ]
+        self.assertTrue(csv_active_cases)
+        for c in csv_active_cases:
+            fa = c["expected_export"]["file_assertions"]
+            self.assertEqual(fa.get("format"), "csv")
+            self.assertEqual(fa.get("row_count"), 2)
+            self.assertEqual(fa.get("row_predicates"), {"status": "active"})
+            self.assertIn("export.transparent", c["expected_display"]["disabled_controls"])
+
+        # Verify Markdown report renders cleanly
+        md = im.render_matrix_markdown(mat)
+        self.assertIn("Expected-Outcomes Interaction Matrix", md)
+        self.assertIn("Export Studio", md)
+        self.assertIn("GUARD-", md)
+
+    def test_exhaustive_mode_includes_full_cartesian_and_full_sequences(self) -> None:
+        inv = _sample_inventory()
+        inv["app"]["supports_undo_redo"] = True
+        mat = im.generate_matrix(inv, mode="exhaustive", seed=42)
+
+        # export_panel has 3*2*2*2 = 24 raw combos minus 8 invalid (jpeg/csv + transparent=True) = 16 valid combos!
+        audit = mat["summary"]["cluster_state_space_audit"]["export_panel"]
+        self.assertEqual(audit["strategy"], "full_cartesian_100pct")
+        self.assertEqual(audit["valid_combinations_total"], 16)
+        self.assertEqual(audit["full_coverage_pct"], 100.0)
+
+        # Confirm literally ALL 16 valid permutations exist in non-guard export_panel cases
+        panel_ctrls = [c for c in inv["controls"] if c.get("group_id") == "export_panel" and c["kind"] != "export_trigger"]
+        all_valid, truncated = im.enumerate_all_valid_assignments(panel_ctrls, inv["constraints"])
+        self.assertFalse(truncated)
+        self.assertEqual(len(all_valid), 16)
+        panel_cases = [c for c in mat["cases"] if c["group_id"] == "export_panel" and c["category"] != "conflict_guard"]
+        for valid_combo in all_valid:
+            self.assertTrue(
+                any(all(pc["combination"].get(k) == v for k, v in valid_combo.items()) for pc in panel_cases),
+                f"Missing valid Cartesian combination: {valid_combo}",
+            )
+
+        # Verify fallback to t=3 + t=2 when valid state space exceeds full_threshold
+        mat_fallback = im.generate_matrix(inv, mode="full", full_threshold=4, seed=42)
+        self.assertEqual(
+            mat_fallback["summary"]["cluster_state_space_audit"]["export_panel"]["strategy"],
+            "t3_plus_t2_covering_fallback",
+        )
+        self.assertEqual(mat_fallback["summary"]["pairwise_coverage_pct"], 100.0)
+        self.assertIn("three_way", {c["category"] for c in mat_fallback["cases"]})
+
+        # Verify sequence coverage: ALL 3 toggles get reversibility, plus order-independence, mode round-trip, undo/redo, rapid-trigger
+        seq_titles = [c["title"] for c in mat["cases"] if c["category"] == "sequence"]
+        for toggle_id in ("export.transparent", "export.watermark", "export.active_only"):
+            self.assertTrue(
+                any(f"Toggle reversibility: {toggle_id}=ON" in t for t in seq_titles),
+                f"Expected reversibility sequence for {toggle_id} in {seq_titles}",
+            )
+        self.assertTrue(any("Order independence" in t for t in seq_titles))
+        self.assertTrue(any("Mode round-trip" in t for t in seq_titles))
+        self.assertTrue(any("Undo/Redo round-trip" in t for t in seq_titles))
+        self.assertTrue(any("Rapid double-trigger" in t for t in seq_titles))
+
+    def test_auto_boundary_expansion_and_all_cluster_global_modes(self) -> None:
+        inv = {
+            "app": {"name": "MultiCluster Studio", "platform": "macos", "target": "/Applications/Studio.app"},
+            "controls": [
+                {"id": "c1.slider", "group_id": "g1", "kind": "slider", "range": {"min": 0, "max": 100, "default": 50}, "oracle_basis": "Source rule", "effects": {"display": "Updates opacity"}},
+                {"id": "c2.step", "group_id": "g2", "kind": "stepper", "range": {"min": 1, "max": 5, "step": 1, "default": 1}, "oracle_basis": "Source rule", "effects": {"display": "Updates copies"}},
+                {"id": "c3.title", "group_id": "g3", "kind": "text_input", "oracle_basis": "Source rule", "effects": {"display": "Updates title"}},
+                {"id": "theme", "global_mode": True, "kind": "mode", "values": ["light", "dark"], "default_value": "light", "oracle_basis": "UI contract", "effects": {"display": "Switches theme"}},
+            ],
+        }
+        val = im.validate_inventory(inv)
+        self.assertTrue(val["valid"], val["errors"])
+        self.assertEqual(val["summary"]["auto_expanded_boundary_controls"], 3)
+
+        mat = im.generate_matrix(inv, mode="standard", seed=42)
+        slider_vals = {c["combination"].get("c1.slider") for c in mat["cases"] if "c1.slider" in c["combination"]}
+        self.assertTrue({0, 25, 50, 75, 100}.issubset(slider_vals), f"Got slider vals: {slider_vals}")
+        text_vals = {c["combination"].get("c3.title") for c in mat["cases"] if "c3.title" in c["combination"]}
+        self.assertIn("", text_vals)
+        self.assertTrue(any("日本語" in str(v) for v in text_vals))
+
+        # Global modes must cross representatives from ALL 3 clusters (g1, g2, g3), not just 2!
+        gm_keys = set()
+        for c in mat["cases"]:
+            if c["category"] == "global_mode":
+                gm_keys.update(c["combination"].keys())
+        self.assertTrue({"theme", "c1.slider", "c2.step", "c3.title"}.issubset(gm_keys), f"Global modes keys: {gm_keys}")
+
+    def test_mechanical_inventory_coverage_and_execution_completeness_gates(self) -> None:
+        cli = SCRIPT_DIR / "real_user_audit.py"
+        inv = _sample_inventory()
+        # Live Web snapshot contains an extra uninventoried button (#secret-reset)
+        live_snap = {
+            "nodes": [
+                {"id": 1, "role": "select", "identifier": "format", "selector": "#format", "label": "Format", "interactive": True},
+                {"id": 2, "role": "checkbox", "identifier": "transparent", "selector": "#transparent", "label": "Transparent", "interactive": True},
+                {"id": 3, "role": "checkbox", "identifier": "watermark", "selector": "#watermark", "label": "Watermark", "interactive": True},
+                {"id": 4, "role": "checkbox", "identifier": "active-only", "selector": "#active-only", "label": "Active Only", "interactive": True},
+                {"id": 5, "role": "button", "identifier": "export-btn", "selector": "#export-btn", "label": "Export File", "interactive": True},
+                {"id": 6, "role": "button", "identifier": "secret-reset", "selector": "#secret-reset", "label": "Reset All", "interactive": True},
+            ]
+        }
+        # Live macOS menu dump contains an uninventoried app menu item ("File > Export PDF...") + OS boilerplate
+        menu_dump = {
+            "menus": [
+                {"title": "Apple", "items": [{"title": "About This Mac", "path": "Apple > About This Mac"}]},
+                {"title": "File", "items": [{"title": "Export PDF...", "path": "File > Export PDF...", "enabled": True}]},
+            ]
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            inv_p = d / "inv.json"
+            snap_p = d / "snap.json"
+            menu_p = d / "menu.json"
+            inv_p.write_text(json.dumps(inv), encoding="utf-8")
+            snap_p.write_text(json.dumps(live_snap), encoding="utf-8")
+            menu_p.write_text(json.dumps(menu_dump), encoding="utf-8")
+
+            # Must FAIL (exit 1) when #secret-reset and File > Export PDF... are missing!
+            r_miss = subprocess.run(
+                [sys.executable, str(cli), "audit-inventory-coverage", "--inventory", str(inv_p), "--snapshot", str(snap_p), "--menu", str(menu_p)],
+                capture_output=True, text=True, shell=False, check=False,
+            )
+            self.assertEqual(r_miss.returncode, 1)
+            cov_miss = json.loads(r_miss.stdout)
+            self.assertFalse(cov_miss["passed"])
+            self.assertEqual(cov_miss["uninventoried_count"], 2)
+
+            # Add the 2 missing controls -> must PASS (exit 0, 100% coverage)!
+            inv["controls"].extend([
+                {"id": "toolbar.reset", "group_id": "export_panel", "kind": "button", "locator": {"selector": "#secret-reset"}, "values": ["trigger"], "oracle_basis": "Source rule", "effects": {"display": "Resets defaults"}},
+                {"id": "menu.export_pdf", "group_id": "export_panel", "kind": "menu_item", "locator": {"menu_path": "File > Export PDF..."}, "values": ["trigger"], "oracle_basis": "Source rule", "effects": {"display": "Opens PDF export"}},
+            ])
+            inv_p.write_text(json.dumps(inv), encoding="utf-8")
+            r_ok = subprocess.run(
+                [sys.executable, str(cli), "audit-inventory-coverage", "--inventory", str(inv_p), "--snapshot", str(snap_p), "--menu", str(menu_p)],
+                capture_output=True, text=True, shell=False, check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            cov_ok = json.loads(r_ok.stdout)
+            self.assertTrue(cov_ok["passed"])
+            self.assertEqual(cov_ok["inventory_coverage_pct"], 100.0)
+
+            # Test Execution Completeness Gate (verify-completeness)
+            mat_p = d / "matrix.json"
+            mat = im.generate_matrix(inv, mode="smoke", seed=42)
+            mat_p.write_text(json.dumps(mat), encoding="utf-8")
+            ev_file = d / "out.png"
+            _write_test_png(ev_file)
+            ledger_p = d / "ledger.jsonl"
+
+            # Also verify an export case lacking export_oracle fails completeness gate!
+            ledger_no_exp = d / "ledger_no_exp.jsonl"
+            for c in mat["cases"]:
+                ac.append_ledger_record(
+                    ledger_no_exp,
+                    {"case_id": c["case_id"], "status": "pass", "diagnosis_basis": "Observed behavior"},
+                    evidence_paths=[ev_file],
+                )
+            r_no_exp = subprocess.run(
+                [sys.executable, str(cli), "verify-completeness", "--matrix", str(mat_p), "--ledger", str(ledger_no_exp)],
+                capture_output=True, text=True, shell=False, check=False,
+            )
+            self.assertEqual(r_no_exp.returncode, 1)
+            no_exp_obj = json.loads(r_no_exp.stdout)
+            self.assertTrue(len(no_exp_obj["export_cases_missing_evidence"]) >= 1)
+
+            # Record all but the last case -> must FAIL with missing_case_ids!
+            for c in mat["cases"][:-1]:
+                rec = {"case_id": c["case_id"], "status": "pass", "diagnosis_basis": "Observed behavior"}
+                if c["expected_export"].get("triggered"):
+                    rec["export_oracle"] = {"passed": True}
+                ac.append_ledger_record(ledger_p, rec, evidence_paths=[ev_file])
+
+            r_inc = subprocess.run(
+                [sys.executable, str(cli), "verify-completeness", "--matrix", str(mat_p), "--ledger", str(ledger_p)],
+                capture_output=True, text=True, shell=False, check=False,
+            )
+            self.assertEqual(r_inc.returncode, 1)
+            inc_obj = json.loads(r_inc.stdout)
+            self.assertEqual(inc_obj["missing_case_ids"], [mat["cases"][-1]["case_id"]])
+
+            # Record the final case -> must PASS (exit 0, 100% executed)!
+            last_c = mat["cases"][-1]
+            last_rec = {"case_id": last_c["case_id"], "status": "pass", "diagnosis_basis": "Observed behavior"}
+            if last_c["expected_export"].get("triggered"):
+                last_rec["export_oracle"] = {"passed": True}
+            ac.append_ledger_record(ledger_p, last_rec, evidence_paths=[ev_file])
+
+            r_comp = subprocess.run(
+                [sys.executable, str(cli), "verify-completeness", "--matrix", str(mat_p), "--ledger", str(ledger_p)],
+                capture_output=True, text=True, shell=False, check=False,
+            )
+            self.assertEqual(r_comp.returncode, 0, r_comp.stdout + r_comp.stderr)
+            comp_obj = json.loads(r_comp.stdout)
+            self.assertTrue(comp_obj["passed"])
+            self.assertEqual(comp_obj["execution_coverage_pct"], 100.0)
+
+
+# ---------------------------------------------------------------------------
+# 3. Export File Oracle Tests
+# ---------------------------------------------------------------------------
+
+
+class TestExportOracles(unittest.TestCase):
+    def test_png_jpeg_pdf_csv_json_zip_and_differential_compare(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            before = eo.snapshot_directory(d)
+
+            png_trans = d / "transparent.png"
+            png_opaque = d / "opaque.png"
+            png_blank = d / "blank.png"
+            jpg = d / "photo.jpg"
+            fake_png = d / "lies.png"
+            pdf = d / "report.pdf"
+            csv_file = d / "active.csv"
+            json_file = d / "meta.json"
+            zip_file = d / "bundle.zip"
+
+            _write_test_png(png_trans, width=16, height=16, rgba=True, transparent_bg=True, stripe=True)
+            _write_test_png(png_opaque, width=16, height=16, rgba=False, transparent_bg=False, stripe=True)
+            _write_test_png(png_blank, width=8, height=8, rgba=False, transparent_bg=False, stripe=False)
+            _write_minimal_jpeg(jpg, width=320, height=240)
+            _write_minimal_jpeg(fake_png, width=64, height=64)  # JPEG bytes saved with .png extension!
+            _write_minimal_pdf(pdf, pages=2, text="Watermark Confirmed")
+            csv_file.write_text("id,status,name\n1,active,Alpha\n2,active,Beta\n", encoding="utf-8")
+            json_file.write_text(json.dumps({"meta": {"watermark": True}, "count": 2}), encoding="utf-8")
+            with zipfile.ZipFile(zip_file, "w") as zf:
+                zf.writestr("manifest.json", '{"ok":true}')
+
+            after = eo.snapshot_directory(d)
+            diff = eo.diff_directory_snapshots(before, after)
+            self.assertEqual(diff["added_count"], 9)
+
+            # Transparent RGBA PNG passes
+            r_trans = eo.verify_export_expectations(
+                png_trans,
+                {"format": "png", "width": 16, "height": 16, "has_alpha": True, "expect_transparent_pixels": True, "expect_non_uniform": True},
+            )
+            self.assertTrue(r_trans["passed"], r_trans["failures"])
+
+            # Opaque PNG fails transparency check
+            r_op_fail = eo.verify_export_expectations(png_opaque, {"format": "png", "has_alpha": True})
+            self.assertFalse(r_op_fail["passed"])
+            self.assertEqual(r_op_fail["diagnosis_basis"], "Measured difference")
+
+            # Blank solid PNG fails non_uniform check
+            r_blank = eo.verify_export_expectations(png_blank, {"format": "png", "expect_non_uniform": True})
+            self.assertFalse(r_blank["passed"])
+
+            # JPEG passes; fake .png caught by magic bytes!
+            r_jpg = eo.verify_export_expectations(jpg, {"format": "jpeg", "width": 320, "height": 240, "has_alpha": False})
+            self.assertTrue(r_jpg["passed"], r_jpg["failures"])
+            r_fake = eo.verify_export_expectations(fake_png, {"format": "png"})
+            self.assertFalse(r_fake["passed"])
+
+            # PDF passes pages + FlateDecode text check
+            r_pdf = eo.verify_export_expectations(pdf, {"format": "pdf", "page_count": 2, "required_substrings": ["Watermark Confirmed"]})
+            self.assertTrue(r_pdf["passed"], r_pdf["failures"])
+
+            # CSV passes column, row count, and active predicate
+            r_csv = eo.verify_export_expectations(
+                csv_file,
+                {"format": "csv", "required_columns": ["id", "status"], "row_count": 2, "row_predicates": {"status": "active"}},
+            )
+            self.assertTrue(r_csv["passed"], r_csv["failures"])
+
+            # JSON passes nested dotted keys
+            r_json = eo.verify_export_expectations(
+                json_file,
+                {"format": "json", "required_keys": ["meta.watermark"], "key_equals": {"meta.watermark": True, "count": 2}},
+            )
+            self.assertTrue(r_json["passed"], r_json["failures"])
+
+            # ZIP passes CRC + member check
+            r_zip = eo.verify_export_expectations(zip_file, {"format": "zip", "required_members": ["manifest.json"]})
+            self.assertTrue(r_zip["passed"], r_zip["failures"])
+
+            # Differential export check proves transparent vs opaque differs, identical fails expect_different
+            cmp_diff = eo.compare_exports(png_opaque, png_trans, expect_different=True)
+            self.assertTrue(cmp_diff["passed"])
+            self.assertTrue(cmp_diff["sha256_changed"])
+            cmp_noop = eo.compare_exports(png_opaque, png_opaque, expect_different=True)
+            self.assertFalse(cmp_noop["passed"])
+
+
+# ---------------------------------------------------------------------------
+# 4. macOS Desktop Driver Live Read-Only Preflight & Compile Tests
+# ---------------------------------------------------------------------------
+
+
+class TestMacOSDriverReadOnly(unittest.TestCase):
+    def test_compile_preflight_windows_watchdog_and_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # HID Lock contention check
+            lock_path = tmp_dir / "desktop-hid.lock"
+            with dcu.DesktopHidLock(lock_path, purpose="test-lock"):
+                with self.assertRaises(dcu.HidLockError):
+                    with dcu.DesktopHidLock(lock_path, timeout_s=0.05):
+                        pass
+
+            # Compile mac_desktop_cu.swift into temp dir & verify cache hit
+            b1 = dcu.ensure_binary(build_dir=tmp_dir / "bin")
+            self.assertTrue(b1.is_file())
+            mtime1 = b1.stat().st_mtime_ns
+            b2 = dcu.ensure_binary(build_dir=tmp_dir / "bin")
+            self.assertEqual(b1, b2)
+            self.assertEqual(b2.stat().st_mtime_ns, mtime1)
+
+            cu = dcu.DesktopCU(binary_path=b1)
+            pre = cu.preflight()
+            self.assertEqual(pre["command"], "preflight")
+            self.assertGreater(pre["physical_memory_bytes"], 0)
+
+            wins = cu.windows(on_screen_only=True)
+            self.assertEqual(wins["command"], "windows")
+            self.assertIsInstance(wins["windows"], list)
+
+            # Self-PID watchdog circuit breaker (exit 42)
+            sentinel = tmp_dir / "sentinel.json"
+            with self.assertRaises(dcu.WatchdogTriggeredError) as ctx:
+                cu.run_watchdog(
+                    out=tmp_dir / "wd.jsonl",
+                    pid=os.getpid(),
+                    interval_ms=150,
+                    warn_rss_gb=0.0001,
+                    stop_rss_gb=0.0001,
+                    stop_swap_gb=256.0,
+                    sentinel_out=sentinel,
+                    max_seconds=2.0,
+                )
+            self.assertEqual(ctx.exception.returncode, 42)
+            self.assertTrue(dcu.check_watchdog_sentinel(sentinel)["should_stop"])
+
+
+# ---------------------------------------------------------------------------
+# 5. iOS Touch Driver Validation, Read-Only Preflight & Xcode Build Test
+# ---------------------------------------------------------------------------
+
+
+class TestIosDriverReadOnlyAndBuild(unittest.TestCase):
+    def test_explicit_udid_and_lock_and_preflight(self) -> None:
+        with self.assertRaises(ValueError):
+            icu.validate_udid("booted")
+        with self.assertRaises(ValueError):
+            icu.validate_udid("")
+        with self.assertRaises(ValueError):
+            icu.validate_udid("not-a-uuid")
+
+        valid_u = icu.validate_udid("11111111-2222-3333-4444-555555555555")
+        self.assertEqual(valid_u, "11111111-2222-3333-4444-555555555555")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with icu.IosSimulatorLock(valid_u, lock_dir=tmp):
+                with self.assertRaises(icu.IosLockError):
+                    with icu.IosSimulatorLock(valid_u, lock_dir=tmp, timeout_s=0.05):
+                        pass
+
+        pre = icu.ios_preflight()
+        self.assertEqual(pre["platform"], "ios")
+        self.assertTrue(pre["explicit_udid_enforced"])
+        self.assertTrue(pre["touch_bridge_project_present"])
+        self.assertTrue(pre["ready"], f"iOS preflight not ready: {pre}")
+
+    def test_xcodebuild_touch_bridge_compiles_cleanly(self) -> None:
+        # Read-only compile verification (boots zero simulators)
+        with tempfile.TemporaryDirectory() as tmp:
+            dd = Path(tmp) / "derived"
+            xctestrun = icu.ensure_touch_bridge_built(derived_data_dir=dd)
+            self.assertTrue(xctestrun.is_file(), f"Expected .xctestrun at {xctestrun}")
+            mtime1 = xctestrun.stat().st_mtime_ns
+            # Second call hits SHA-256 stamp cache instantly
+            xctestrun2 = icu.ensure_touch_bridge_built(derived_data_dir=dd)
+            self.assertEqual(xctestrun, xctestrun2)
+            self.assertEqual(xctestrun2.stat().st_mtime_ns, mtime1)
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-End Local Web App Audit (WebCU + Matrix + Export Oracles + Zero Orphans)
+# ---------------------------------------------------------------------------
+
+_TEST_WEB_HTML = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Export Studio Audit Target</title></head>
+<body>
+  <h1>Export Studio</h1>
+  <label>Format:
+    <select id="format">
+      <option value="png">png</option>
+      <option value="jpeg">jpeg</option>
+      <option value="csv">csv</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="transparent" /> Transparent Background</label>
+  <label><input type="checkbox" id="watermark" /> Include Watermark</label>
+  <label><input type="checkbox" id="active-only" /> Active Rows Only</label>
+  <button id="export-btn" type="button" style="min-width:120px;min-height:46px;">Export File</button>
+  <canvas id="preview" width="64" height="64" style="display:block;border:1px solid #888;margin-top:8px;"></canvas>
+  <div id="status" role="status" data-audit-output="true">Ready</div>
+  <script>
+    const fmt = document.getElementById('format');
+    const tr = document.getElementById('transparent');
+    const wm = document.getElementById('watermark');
+    const act = document.getElementById('active-only');
+    const status = document.getElementById('status');
+    const canvas = document.getElementById('preview');
+    const ctx = canvas.getContext('2d');
+    const rows = [
+      { id: 1, status: 'active', name: 'Alpha' },
+      { id: 2, status: 'archived', name: 'Beta' },
+      { id: 3, status: 'active', name: 'Gamma' },
+      { id: 4, status: 'archived', name: 'Delta' },
+    ];
+    let counter = 0;
+
+    function syncUI() {
+      const f = fmt.value;
+      if (f === 'jpeg' || f === 'csv') {
+        tr.checked = false;
+        tr.disabled = true;
+      } else {
+        tr.disabled = false;
+      }
+      ctx.clearRect(0, 0, 64, 64);
+      if (!tr.checked) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, 64, 64);
+      }
+      ctx.fillStyle = '#2563eb';
+      ctx.fillRect(16, 16, 32, 32);
+      if (wm.checked) {
+        ctx.fillStyle = '#dc2626';
+        ctx.fillRect(4, 4, 14, 14);
+      }
+      const visRows = act.checked ? rows.filter(r => r.status === 'active') : rows;
+      status.textContent = `fmt=${f}|tr=${tr.checked}|wm=${wm.checked}|rows=${visRows.length}`;
+    }
+
+    for (const el of [fmt, tr, wm, act]) el.addEventListener('change', syncUI);
+    syncUI();
+
+    document.getElementById('export-btn').addEventListener('click', () => {
+      syncUI();
+      counter++;
+      const f = fmt.value;
+      const a = document.createElement('a');
+      if (f === 'csv') {
+        const visRows = act.checked ? rows.filter(r => r.status === 'active') : rows;
+        const lines = ['id,status,name', ...visRows.map(r => `${r.id},${r.status},${r.name}`)];
+        const blob = new Blob([lines.join('\\n') + '\\n'], { type: 'text/csv' });
+        a.href = URL.createObjectURL(blob);
+        a.download = `export-${counter}.csv`;
+        a.click();
+      } else {
+        const mime = f === 'jpeg' ? 'image/jpeg' : 'image/png';
+        a.href = canvas.toDataURL(mime);
+        a.download = `export-${counter}.${f}`;
+        a.click();
+      }
+      status.textContent += '|exported=' + counter;
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+class TestEndToEndWebAuditAndZeroOrphans(unittest.TestCase):
+    def test_web_combinations_downloads_ledger_and_zero_orphans(self) -> None:
+        pre = wcu.web_preflight()
+        self.assertTrue(pre["ready"], f"Web preflight failed: {pre}")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = _TEST_WEB_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                dl_dir = tmp_dir / "downloads"
+                ledger = tmp_dir / "ledger.jsonl"
+
+                with wcu.WebCU(headless=True, viewport="desktop", downloads_dir=dl_dir) as web:
+                    web.navigate(f"http://127.0.0.1:{port}/")
+                    snap0 = web.snapshot(out=tmp_dir / "s0.png", dom_out=tmp_dir / "s0.dom.json", annotated_out=tmp_dir / "s0.ann.png")
+                    self.assertTrue((tmp_dir / "s0.png").is_file())
+                    self.assertTrue((tmp_dir / "s0.ann.png").is_file())
+
+                    # Export 1: PNG opaque baseline
+                    known = [f["filename"] for f in web.list_downloads()["files"]]
+                    web.click(selector="#export-btn")
+                    dl1 = web.wait_download(known_files=known, timeout_ms=10000)
+                    self.assertTrue(dl1["ok"], dl1)
+                    exp1 = eo.verify_export_expectations(
+                        dl1["file"]["path"],
+                        {"format": "png", "width": 64, "height": 64, "expect_transparent_pixels": False, "expect_non_uniform": True},
+                    )
+                    self.assertTrue(exp1["passed"], exp1["failures"])
+
+                    # Export 2: PNG + Transparent ON + Watermark ON -> must have transparent pixels AND differ from opaque baseline!
+                    web.click(selector="#transparent")
+                    web.click(selector="#watermark")
+                    known = [f["filename"] for f in web.list_downloads()["files"]]
+                    web.click(selector="#export-btn")
+                    dl2 = web.wait_download(known_files=known, timeout_ms=10000)
+                    self.assertTrue(dl2["ok"], dl2)
+                    exp2 = eo.verify_export_expectations(
+                        dl2["file"]["path"],
+                        {"format": "png", "width": 64, "height": 64, "has_alpha": True, "expect_transparent_pixels": True, "expect_non_uniform": True},
+                    )
+                    self.assertTrue(exp2["passed"], exp2["failures"])
+                    cmp12 = eo.compare_exports(dl1["file"]["path"], dl2["file"]["path"], expect_different=True)
+                    self.assertTrue(cmp12["passed"], cmp12)
+
+                    # Conflict Guard: switching to JPEG disables #transparent & exports valid JPEG!
+                    web.select_option("#format", "jpeg")
+                    snap_jpg = web.snapshot(out=tmp_dir / "s_jpg.png")
+                    tr_node = next(n for n in snap_jpg["dom"]["nodes"] if n["identifier"] == "transparent")
+                    self.assertFalse(tr_node["enabled"], "Transparent toggle should be disabled in JPEG mode")
+                    known = [f["filename"] for f in web.list_downloads()["files"]]
+                    web.click(selector="#export-btn")
+                    dl3 = web.wait_download(known_files=known, timeout_ms=10000)
+                    self.assertTrue(dl3["ok"], dl3)
+                    exp3 = eo.verify_export_expectations(dl3["file"]["path"], {"format": "jpeg", "width": 64, "height": 64, "has_alpha": False})
+                    self.assertTrue(exp3["passed"], exp3["failures"])
+
+                    # Combination: CSV + Active Rows Only ON (mobile touch tap!) -> exactly 2 active rows
+                    web.set_viewport("mobile")
+                    web.select_option("#format", "csv")
+                    web.touch_tap(selector="#active-only")
+                    known = [f["filename"] for f in web.list_downloads()["files"]]
+                    web.touch_tap(selector="#export-btn")
+                    dl4 = web.wait_download(known_files=known, timeout_ms=10000)
+                    self.assertTrue(dl4["ok"], dl4)
+                    exp4 = eo.verify_export_expectations(
+                        dl4["file"]["path"],
+                        {"format": "csv", "required_columns": ["id", "status", "name"], "row_count": 2, "row_predicates": {"status": "active"}},
+                    )
+                    self.assertTrue(exp4["passed"], exp4["failures"])
+
+                    sigs = web.signals()
+                    self.assertEqual(sigs["console_errors"], [])
+                    self.assertEqual(sigs["page_errors"], [])
+                    self.assertEqual(sigs["http_errors"], [])
+
+                    ac.append_ledger_record(
+                        ledger,
+                        {
+                            "case_id": "E2E-WEB-001",
+                            "platform": "web",
+                            "status": "pass",
+                            "diagnosis_basis": "Observed behavior",
+                            "oracle_basis": "Source rule",
+                        },
+                        evidence_paths=[tmp_dir / "s0.png", dl1["file"]["path"], dl2["file"]["path"], dl3["file"]["path"], dl4["file"]["path"]],
+                    )
+                    self.assertTrue(ac.verify_ledger_integrity(ledger)["valid"])
+
+                # Verify ZERO orphaned rua-chrome-profile- browser processes remain after WebCU exit!
+                ps = subprocess.run(["ps", "-axo", "pid=,ppid=,comm=,command="], capture_output=True, text=True, shell=False, check=True)
+                leftovers = [
+                    ln for ln in ps.stdout.splitlines()
+                    if "--user-data-dir=" in ln
+                    and "rua-chrome-profile-" in ln
+                    and any(b in ln.lower() for b in ("chrome", "chromium", "msedge", "brave"))
+                    and not ln.strip().split()[2].endswith(("sh", "zsh", "bash", "grep"))
+                ]
+                self.assertEqual(leftovers, [], f"Orphaned headless browser processes remained: {leftovers}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestUnifiedCliSubcommands(unittest.TestCase):
+    def test_cli_validate_generate_verify_export_and_blind_sample(self) -> None:
+        cli = SCRIPT_DIR / "real_user_audit.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            inv_path = d / "inventory.json"
+            inv_path.write_text(json.dumps(_sample_inventory(), indent=2), encoding="utf-8")
+            mat_json = d / "matrix.json"
+            mat_md = d / "matrix.md"
+
+            r_val = subprocess.run([sys.executable, str(cli), "validate-inventory", str(inv_path)], capture_output=True, text=True, shell=False, check=True)
+            self.assertTrue(json.loads(r_val.stdout)["valid"])
+
+            r_mat = subprocess.run(
+                [sys.executable, str(cli), "generate-matrix", "--inventory", str(inv_path), "--out-json", str(mat_json), "--out-md", str(mat_md), "--mode", "standard"],
+                capture_output=True, text=True, shell=False, check=True,
+            )
+            self.assertEqual(json.loads(r_mat.stdout)["summary"]["pairwise_coverage_pct"], 100.0)
+            self.assertTrue(mat_json.is_file() and mat_md.is_file())
+
+            png_base = d / "base.png"
+            png_var = d / "var.png"
+            _write_test_png(png_base, width=12, height=12, rgba=False, transparent_bg=False)
+            _write_test_png(png_var, width=12, height=12, rgba=True, transparent_bg=True)
+            r_exp = subprocess.run(
+                [
+                    sys.executable, str(cli), "verify-export", str(png_var),
+                    "--expect-json", json.dumps({"format": "png", "width": 12, "height": 12, "has_alpha": True, "expect_transparent_pixels": True}),
+                    "--compare-baseline", str(png_base),
+                ],
+                capture_output=True, text=True, shell=False, check=True,
+            )
+            exp_obj = json.loads(r_exp.stdout)
+            self.assertTrue(exp_obj["overall_passed"])
+            self.assertTrue(exp_obj["comparison"]["sha256_changed"])
+
+            ledger = d / "ledger.jsonl"
+            ac.append_ledger_record(ledger, {"case_id": "C1", "status": "pass", "diagnosis_basis": "Observed behavior"}, evidence_paths=[png_var])
+            ac.append_ledger_record(ledger, {"case_id": "C2", "status": "fail", "diagnosis_basis": "Measured difference"}, evidence_paths=[png_base])
+            r_ver = subprocess.run([sys.executable, str(cli), "verify-ledger", str(ledger)], capture_output=True, text=True, shell=False, check=True)
+            self.assertTrue(json.loads(r_ver.stdout)["valid"])
+
+            blind_out = d / "blind.json"
+            r_blind = subprocess.run([sys.executable, str(cli), "blind-sample", str(ledger), "--seed", "7", "--out", str(blind_out)], capture_output=True, text=True, shell=False, check=True)
+            blind_obj = json.loads(r_blind.stdout)
+            self.assertEqual(blind_obj["sampling_summary"]["blind_review_count"], 2)
+            self.assertTrue(blind_out.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
