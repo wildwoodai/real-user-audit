@@ -36,6 +36,7 @@ import desktop_cu as dcu  # noqa: E402
 import export_oracles as eo  # noqa: E402
 import interaction_matrix as im  # noqa: E402
 import ios_cu as icu  # noqa: E402
+import visual_oracles as vo  # noqa: E402
 import web_cu as wcu  # noqa: E402
 
 
@@ -1046,6 +1047,161 @@ class TestUnifiedCliSubcommands(unittest.TestCase):
             blind_obj = json.loads(r_blind.stdout)
             self.assertEqual(blind_obj["sampling_summary"]["blind_review_count"], 2)
             self.assertTrue(blind_out.is_file())
+
+
+class TestVisualOraclesAndDiscovery(unittest.TestCase):
+    def test_ciede2000_published_sharma_reference_and_png_roundtrip(self) -> None:
+        # Sharma-Wu-Dalal (2005) Table 1 Pair #1: analytical Delta-E 2000 = 2.0425
+        de1 = vo.ciede2000((50.0, 2.6772, -79.7751), (50.0, 0.0, -82.7485))
+        self.assertAlmostEqual(de1, 2.0425, delta=0.001)
+        # Pair #2: analytical Delta-E 2000 = 2.8615
+        de2 = vo.ciede2000((50.0, 3.1571, -77.2803), (50.0, 0.0, -82.7485))
+        self.assertAlmostEqual(de2, 2.8615, delta=0.001)
+        # Identical Lab -> 0.0
+        self.assertEqual(vo.ciede2000((62.0, -10.0, 22.0), (62.0, -10.0, 22.0)), 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "roundtrip.png"
+            rgba = bytearray([10, 20, 30, 255, 200, 100, 50, 128, 0, 0, 0, 0, 255, 255, 255, 255])
+            vo.write_png_rgba(p, 2, 2, rgba)
+            w, h, dec = vo.decode_png_rgba(p)
+            self.assertEqual((w, h), (2, 2))
+            self.assertEqual(dec, rgba)
+
+    def test_visual_comparison_roi_ignore_mask_and_3up_heatmap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            w, h = 64, 64
+            base = bytearray(w * h * 4)
+            shifted = bytearray(w * h * 4)
+            clock_only = bytearray(w * h * 4)
+            for y in range(h):
+                for x in range(w):
+                    i = (y * w + x) * 4
+                    # Clean gradient + crisp blue center card
+                    in_card = 16 <= x < 48 and 16 <= y < 48
+                    r, g, b = (37, 99, 235) if in_card else (240 - x // 2, 240 - y // 2, 245)
+                    base[i : i + 4] = bytes((r, g, b, 255))
+                    # Global noticeable color shift (warmer/darker card)
+                    sr, sg, sb = (180, 70, 50) if in_card else (r, g, b)
+                    shifted[i : i + 4] = bytes((sr, sg, sb, 255))
+                    # Identical EXCEPT bright-red dynamic clock badge in top-right (48..63, 0..15)
+                    in_clock = x >= 48 and y < 16
+                    cr, cg, cb = (240, 20, 20) if in_clock else (r, g, b)
+                    clock_only[i : i + 4] = bytes((cr, cg, cb, 255))
+
+            ref_p = vo.write_png_rgba(d / "ref.png", w, h, base)
+            shift_p = vo.write_png_rgba(d / "shifted.png", w, h, shifted)
+            clock_p = vo.write_png_rgba(d / "clock.png", w, h, clock_only)
+
+            # 1. Identical passes color_critical with 0.0 dE and 1.0 SSIM
+            same = vo.compare_visual_reference(ref_p, ref_p, preset="color_critical")
+            self.assertTrue(same["passed"])
+            self.assertEqual(same["metrics"]["mean_delta_e2000"], 0.0)
+            self.assertEqual(same["metrics"]["ssim"], 1.0)
+
+            # 2. Color-shifted fails color_critical & emits a valid 3-up diff contact sheet
+            diff_png = d / "diff-3up.png"
+            fail_res = vo.compare_visual_reference(ref_p, shift_p, preset="color_critical", diff_out=diff_png)
+            self.assertFalse(fail_res["passed"])
+            self.assertEqual(fail_res["diagnosis_basis"], "Measured difference")
+            self.assertTrue(diff_png.is_file())
+            png_meta = eo.inspect_png(diff_png)
+            self.assertGreater(png_meta["width"], w * 3)
+            self.assertTrue(png_meta["pixel_stats"]["non_uniform"])
+
+            # 3. Dynamic clock defect fails WITHOUT ignore box, PASSES WITH ignore box or left-half ROI!
+            no_mask = vo.compare_visual_reference(ref_p, clock_p, preset="color_critical")
+            self.assertFalse(no_mask["passed"])
+            with_mask = vo.compare_visual_reference(
+                ref_p, clock_p, preset="color_critical", ignore_boxes=["48,0,16,16"], diff_out=d / "masked-3up.png"
+            )
+            self.assertTrue(with_mask["passed"], with_mask["failures"])
+            self.assertEqual(with_mask["metrics"]["mean_delta_e2000"], 0.0)
+            self.assertEqual(with_mask["dimensions"]["masked_pixels"], 256)
+
+            left_roi = vo.compare_visual_reference(ref_p, clock_p, preset="color_critical", roi="0,0,32,64")
+            self.assertTrue(left_roi["passed"], left_roi["failures"])
+
+    def test_metamorphic_relations_discovery_manifest_and_completeness_gate(self) -> None:
+        cli = SCRIPT_DIR / "real_user_audit.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            w, h = 32, 32
+            dark = bytearray([30, 32, 38, 255] * (w * h))
+            bright = bytearray([220, 224, 232, 255] * (w * h))
+            dark_p = vo.write_png_rgba(d / "dark.png", w, h, dark)
+            bright_p = vo.write_png_rgba(d / "bright.png", w, h, bright)
+
+            # Metamorphic relations
+            self.assertTrue(vo.verify_metamorphic_visual(dark_p, dark_p, relation="identity")["passed"])
+            self.assertFalse(vo.verify_metamorphic_visual(dark_p, bright_p, relation="identity")["passed"])
+            self.assertTrue(vo.verify_metamorphic_visual(dark_p, bright_p, relation="must_differ")["passed"])
+            self.assertFalse(vo.verify_metamorphic_visual(dark_p, dark_p, relation="must_differ")["passed"])
+            self.assertTrue(vo.verify_metamorphic_visual(dark_p, bright_p, relation="luma_increase")["passed"])
+            self.assertFalse(vo.verify_metamorphic_visual(bright_p, dark_p, relation="luma_increase")["passed"])
+            self.assertTrue(vo.verify_metamorphic_visual(bright_p, dark_p, relation="luma_decrease")["passed"])
+
+            # Local read-only discovery CLI
+            r_disc = subprocess.run(
+                [sys.executable, str(cli), "discover-oracles", "--workspace", str(d), "--no-scan-apps"],
+                capture_output=True, text=True, shell=False, check=True,
+            )
+            disc_obj = json.loads(r_disc.stdout)
+            self.assertEqual(disc_obj["command"], "discover-oracles")
+            self.assertIn("media_color", disc_obj["available_cli_engines"])
+
+            # Register oracle & verify tamper detection
+            man_p = d / "reference-oracles.json"
+            subprocess.run(
+                [
+                    sys.executable, str(cli), "register-oracle",
+                    "--manifest", str(man_p),
+                    "--id", "dark-mode-golden",
+                    "--capability", "Dark theme rendering",
+                    "--strategy", "procedural",
+                    "--file", str(dark_p),
+                    "--provenance", "Unit test synthetic dark golden",
+                    "--preset", "color_critical",
+                ],
+                capture_output=True, text=True, shell=False, check=True,
+            )
+            r_vm = subprocess.run([sys.executable, str(cli), "verify-oracle-manifest", str(man_p)], capture_output=True, text=True, shell=False, check=True)
+            self.assertTrue(json.loads(r_vm.stdout)["valid"])
+
+            # Matrix propagation + completeness gate enforcing visual_oracle evidence
+            inv = _sample_inventory()
+            inv["export_channels"][0]["visual_oracle"] = {"oracle_id": "dark-mode-golden", "preset": "color_critical"}
+            mat = im.generate_matrix(inv, mode="smoke", seed=42)
+            self.assertGreaterEqual(mat["summary"]["visual_oracle_cases"], 1)
+            mat_p = d / "matrix.json"
+            mat_p.write_text(json.dumps(mat), encoding="utf-8")
+
+            # Missing visual_oracle verdict must FAIL verify-completeness!
+            led_bad = d / "bad.jsonl"
+            for c in mat["cases"]:
+                rec = {"case_id": c["case_id"], "status": "pass", "diagnosis_basis": "Observed behavior"}
+                if c["expected_export"].get("triggered"):
+                    rec["export_oracle"] = {"passed": True}
+                ac.append_ledger_record(led_bad, rec, evidence_paths=[dark_p])
+            r_bad = subprocess.run([sys.executable, str(cli), "verify-completeness", "--matrix", str(mat_p), "--ledger", str(led_bad)], capture_output=True, text=True, shell=False, check=False)
+            self.assertEqual(r_bad.returncode, 1)
+            self.assertTrue(len(json.loads(r_bad.stdout)["visual_cases_missing_evidence"]) >= 1)
+
+            # With visual_oracle verdict -> PASSES verify-completeness & blind-sample preserves expected_visual_oracle!
+            led_ok = d / "ok.jsonl"
+            for c in mat["cases"]:
+                rec = {"case_id": c["case_id"], "status": "pass", "diagnosis_basis": "Observed behavior"}
+                if c["expected_export"].get("triggered"):
+                    rec["export_oracle"] = {"passed": True}
+                if c.get("expected_visual_oracle"):
+                    rec["expected_visual_oracle"] = c["expected_visual_oracle"]
+                    rec["visual_oracle"] = {"passed": True, "metrics": {"mean_delta_e2000": 0.0, "ssim": 1.0}}
+                ac.append_ledger_record(led_ok, rec, evidence_paths=[dark_p])
+            r_ok = subprocess.run([sys.executable, str(cli), "verify-completeness", "--matrix", str(mat_p), "--ledger", str(led_ok)], capture_output=True, text=True, shell=False, check=False)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            blind = ac.select_blind_verification_sample(led_ok, seed=42, pass_sample_rate=1.0)
+            self.assertTrue(any("expected_visual_oracle" in bc for bc in blind["blind_packet"]["cases"]))
 
 
 if __name__ == "__main__":

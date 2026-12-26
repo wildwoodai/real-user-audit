@@ -811,6 +811,7 @@ def resolve_expected_outcomes(
 
     display_assertions: list[str] = []
     export_assertions: dict[str, Any] = {}
+    visual_oracle: dict[str, Any] = {}
     audio_assertions: list[str] = []
     persistence_assertions: list[str] = []
     oracle_bases: list[str] = []
@@ -834,6 +835,10 @@ def resolve_expected_outcomes(
         exp_eff = _extract_effect_for_value(effects.get("export"), val)
         if exp_eff is not None and cid not in disabled:
             _merge_export_assertions(export_assertions, exp_eff)
+
+        vis_eff = _extract_effect_for_value(effects.get("visual_oracle"), val)
+        if isinstance(vis_eff, dict) and cid not in disabled:
+            visual_oracle.update(copy.deepcopy(vis_eff))
 
         aud_eff = _extract_effect_for_value(effects.get("audio"), val)
         if aud_eff:
@@ -862,6 +867,9 @@ def resolve_expected_outcomes(
             rexp = rule.get("expected_export")
             if rexp is not None:
                 _merge_export_assertions(export_assertions, rexp)
+            rvis = rule.get("expected_visual_oracle")
+            if isinstance(rvis, dict):
+                visual_oracle.update(copy.deepcopy(rvis))
 
     if conflict_guard_meta:
         display_assertions.append(
@@ -895,13 +903,18 @@ def resolve_expected_outcomes(
         _merge_export_assertions(channel_base, export_assertions)
         expected_export["file_assertions"] = channel_base
         expected_export["preview_export_parity"] = bool(export_channel.get("preview_export_parity", True))
+        if isinstance(export_channel.get("visual_oracle"), dict) and not visual_oracle:
+            visual_oracle.update(copy.deepcopy(export_channel["visual_oracle"]))
 
-    return {
+    res_out: dict[str, Any] = {
         "expected_display": expected_display,
         "expected_export": expected_export,
         "matched_combination_rules": matched_rules,
         "oracle_basis": _rank_oracle_basis(oracle_bases),
     }
+    if visual_oracle and not conflict_guard_meta:
+        res_out["expected_visual_oracle"] = visual_oracle
+    return res_out
 
 
 # ---------------------------------------------------------------------------
@@ -1069,6 +1082,7 @@ def generate_matrix(
                 "steps": steps,
                 "expected_display": resolved["expected_display"],
                 "expected_export": resolved["expected_export"],
+                **({"expected_visual_oracle": resolved["expected_visual_oracle"]} if resolved.get("expected_visual_oracle") else {}),
                 "matched_combination_rules": resolved["matched_combination_rules"],
                 "oracle_basis": resolved["oracle_basis"],
                 "destructive": is_destructive,
@@ -1467,6 +1481,7 @@ def generate_matrix(
     inferred_cases = sum(1 for c in cases if c.get("oracle_basis") == "Inferred")
     destructive_cases = sum(1 for c in cases if c.get("destructive"))
     export_cases = sum(1 for c in cases if c.get("expected_export", {}).get("triggered"))
+    visual_oracle_cases = sum(1 for c in cases if bool(c.get("expected_visual_oracle")))
     guard_cases = sum(1 for c in cases if c.get("category") == "conflict_guard")
     full_cartesian_cases = sum(1 for c in cases if c.get("category") == "full_cartesian")
     single_cov_pct = round(100.0 * len(covered_controls) / len(controls), 2) if controls else 100.0
@@ -1479,7 +1494,7 @@ def generate_matrix(
     )
 
     return {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "app": app,
         "coverage_mode": mode,
         "full_threshold": eff_full_threshold,
@@ -1496,6 +1511,7 @@ def generate_matrix(
             "three_way_groups": three_way_stats,
             "conflict_guard_cases": guard_cases,
             "export_cases": export_cases,
+            "visual_oracle_cases": visual_oracle_cases,
             "inferred_cases": inferred_cases,
             "inferred_ratio": inferred_ratio,
             "destructive_cases": destructive_cases,
@@ -1518,7 +1534,7 @@ def render_matrix_markdown(matrix: dict[str, Any]) -> str:
         f"- **Coverage Mode:** `{matrix.get('coverage_mode', 'standard')}` (full-Cartesian threshold: `{matrix.get('full_threshold', 0)}`)",
         f"- **Total Controls Covered:** {summary.get('covered_controls', 0)}/{summary.get('total_controls', 0)} ({summary.get('single_control_coverage_pct', 0)}%)",
         f"- **Pairwise Coverage (valid 2-way pairs):** {summary.get('pairwise_coverage_pct', 100.0)}%",
-        f"- **Total Cases:** {summary.get('total_cases', 0)} (Full Cartesian: {summary.get('full_cartesian_cases', 0)}, Export cases: {summary.get('export_cases', 0)}, Conflict guards: {summary.get('conflict_guard_cases', 0)}, Inferred: {summary.get('inferred_cases', 0)})",
+        f"- **Total Cases:** {summary.get('total_cases', 0)} (Full Cartesian: {summary.get('full_cartesian_cases', 0)}, Export cases: {summary.get('export_cases', 0)}, Visual oracle cases: {summary.get('visual_oracle_cases', 0)}, Conflict guards: {summary.get('conflict_guard_cases', 0)}, Inferred: {summary.get('inferred_cases', 0)})",
     ]
     if summary.get("cluster_state_space_audit"):
         lines.append("- **Cluster Permutation Strategies:** " + ", ".join(
@@ -1551,6 +1567,10 @@ def render_matrix_markdown(matrix: dict[str, Any]) -> str:
             exp_text = exp_text.replace("|", "\\|")
         else:
             exp_text = "—"
+        if case.get("expected_visual_oracle"):
+            vo = case["expected_visual_oracle"]
+            vo_tag = vo.get("oracle_id") or vo.get("metamorphic_relation") or vo.get("preset", "visual")
+            exp_text = (exp_text + f"; Visual Oracle: `{vo_tag}`") if exp_text != "—" else f"Visual Oracle: `{vo_tag}`"
 
         lines.append(
             f"| `{case['case_id']}` | `{case['category']}` | `{case['group_id']}` | "

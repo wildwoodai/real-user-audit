@@ -22,11 +22,12 @@ App-agnostic protocol and zero-external-dependency tooling for auditing **macOS 
 ## Bundled References & Scripts (Load On Demand)
 
 - **Interaction Discovery & Combinatorics:** [references/INTERACTION-ANALYSIS-AND-COMBINATORICS.md](./references/INTERACTION-ANALYSIS-AND-COMBINATORICS.md)
+- **Reference Visual & Output Oracles:** [references/REFERENCE-VISUAL-ORACLES.md](./references/REFERENCE-VISUAL-ORACLES.md)
 - **Export File Oracles:** [references/EXPORT-FILE-ORACLES.md](./references/EXPORT-FILE-ORACLES.md)
 - **macOS Desktop Playbook:** [references/PLATFORM-MACOS.md](./references/PLATFORM-MACOS.md)
 - **Web (Desktop & Mobile Touch) Playbook:** [references/PLATFORM-WEB.md](./references/PLATFORM-WEB.md)
 - **iOS / iPadOS Touch Playbook:** [references/PLATFORM-IOS.md](./references/PLATFORM-IOS.md)
-- **Unified CLI & Engines:** [scripts/real_user_audit.py](./scripts/real_user_audit.py), [scripts/audit_core.py](./scripts/audit_core.py), [scripts/interaction_matrix.py](./scripts/interaction_matrix.py), [scripts/export_oracles.py](./scripts/export_oracles.py)
+- **Unified CLI & Engines:** [scripts/real_user_audit.py](./scripts/real_user_audit.py), [scripts/audit_core.py](./scripts/audit_core.py), [scripts/interaction_matrix.py](./scripts/interaction_matrix.py), [scripts/export_oracles.py](./scripts/export_oracles.py), [scripts/visual_oracles.py](./scripts/visual_oracles.py)
 - **Platform Drivers:** macOS ([scripts/mac_desktop_cu.swift](./scripts/mac_desktop_cu.swift), [scripts/desktop_cu.py](./scripts/desktop_cu.py)), Web ([scripts/web_cu.mjs](./scripts/web_cu.mjs), [scripts/web_cu.py](./scripts/web_cu.py)), iOS ([scripts/ios_cu.py](./scripts/ios_cu.py), [scripts/ios_touch_bridge/](./scripts/ios_touch_bridge/))
 
 ---
@@ -49,6 +50,21 @@ Every audit MUST run all six phases in order and store artifacts in a scratch di
    python3 ~/.gemini/config/skills/real-user-audit/scripts/real_user_audit.py validate-inventory interaction-inventory.json
    python3 ~/.gemini/config/skills/real-user-audit/scripts/real_user_audit.py audit-inventory-coverage \
      --inventory interaction-inventory.json --snapshot crawl-main.json --snapshot crawl-modal.json [--menu mac-menus.json]
+   ```
+
+### Phase 0.5 · Reference Visual & Output Oracles (Research → User Alignment → Golden Generation)
+Whenever correctness depends on rendered visual fidelity (color, media, layout, typography, PDF/vector, charts, 3D, or visual exports) and no pre-approved `reference-oracles.json` exists yet (see [REFERENCE-VISUAL-ORACLES.md](./references/REFERENCE-VISUAL-ORACLES.md)):
+1. **Discover & Research Independent Candidate Oracles:** Run read-only local discovery (`discover-oracles`) plus targeted research to identify **2–4 concrete, independent ways** to generate ground-truth visual outputs across the 5 universal oracle strategies (`differential_app`, `differential_cli`, `design_spec`, `procedural`, `metamorphic`, `user_supplied`)—never reusing the target app's own code path as its own oracle:
+   ```sh
+   python3 ~/.gemini/config/skills/real-user-audit/scripts/real_user_audit.py discover-oracles [--workspace /path/to/repo]
+   ```
+2. **Collaboratively Align With the User:** Present the researched options for each key visual capability (explaining fidelity, automation level, and effort) via `ask_question`, explicitly asking whether the user wants to use one of the proposed options, **suggest their own preferred reference app/method or supply golden files**, or skip visual reference generation.
+3. **Generate, Visually Inspect & Lock Goldens:** Execute the user-approved strategy in scratch space, visually sanity-check every generated golden via `read_file`, lock its SHA-256 digest & provenance via `register-oracle`, and attach `visual_oracle` specs into `interaction-inventory.json` before Phase 1:
+   ```sh
+   python3 ~/.gemini/config/skills/real-user-audit/scripts/real_user_audit.py register-oracle \
+     --manifest reference-oracles.json --id "<id>" --capability "<capability>" \
+     --strategy <differential_app|differential_cli|design_spec|procedural|metamorphic|user_supplied> \
+     --file reference-oracles/<id>.png --provenance "<how generated>" --preset color_critical
    ```
 
 ### Phase 1 · Model (Combinatorial Matrix & Pre-Execution Expected Outcomes)
@@ -92,7 +108,15 @@ Drive the target app **exclusively** through real platform input mechanisms:
        --expect-json case-expect.json --compare-baseline baseline.png
      ```
    - Inspect visual exports (PNG/JPEG/PDF pages) via `read_file` to confirm **preview-to-export parity**.
-3. **Audio, Memory & Crash/Error Signals:**
+3. **Perceptual Reference Visual & Metamorphic Verification** (when cases carry `expected_visual_oracle`):
+   - Run `verify-visual` (CIEDE2000 $\Delta E_{00}$ + windowed SSIM + ROI/ignore-box masking + Display-P3→sRGB normalization + 3-up `REF | ACT | DIFF HEATMAP` PNG) or `verify-metamorphic` (`identity`, `must_differ`, `luma_increase`, `luma_decrease`):
+     ```sh
+     python3 ~/.gemini/config/skills/real-user-audit/scripts/real_user_audit.py verify-visual \
+       --reference reference-oracles/ref.png --actual actual.png --preset color_critical \
+       [--roi x,y,w,h] [--ignore-box x,y,w,h] [--normalize-srgb] --diff-out diff-3up.png
+     ```
+   - Inspect `diff-3up.png` via `read_file` and attach reference, actual, and `diff-3up.png` in `evidence_paths`.
+4. **Audio, Memory & Crash/Error Signals:**
    - macOS: `capture-audio` + `analyze_wav_audio(..., positive_control_wav=...)`, `check_watchdog_sentinel`, and `harvest-crashes` (`.ips`, kernel `memorystatus`, `launchd` signal exits).
    - Web: `web.signals()` (zero `console.error`, uncaught `page_errors`, `http_errors >= 400`, unexpected JS dialogs, target crashes, CLS/LoAF/heap metrics).
    - iOS: `ios.harvest_crashes(...)` (`JetsamEvent*.ips`, `.ips` crash reports) and SpringBoard unexpected alert checks.
@@ -115,7 +139,7 @@ Drive the target app **exclusively** through real platform input mechanisms:
      --matrix expected-outcomes-matrix.json --ledger audit-ledger.jsonl
    python3 ~/.gemini/config/skills/real-user-audit/scripts/real_user_audit.py blind-sample audit-ledger.jsonl --seed 42 --out blind-packet.json
    ```
-   `verify-completeness` fails closed (exit `1`) if the SHA-256 ledger chain is invalid, **any** planned case in `expected-outcomes-matrix.json` was skipped, or any executed non-blocked export case lacks an `export_oracle` verdict and hashed export file digest. Pass `blind_packet` (100% of non-pass checks + seeded 10% random sample of `pass` checks, stripped of auditor verdicts and narratives) to a fresh-context independent reviewer subagent (`Model: "inherit"`) before closing any audit.
+   `verify-completeness` fails closed (exit `1`) if the SHA-256 ledger chain is invalid, **any** planned case in `expected-outcomes-matrix.json` was skipped, any executed non-blocked export case lacks an `export_oracle` verdict and hashed export file digest, or any executed non-blocked visual-oracle case lacks a `visual_oracle` verdict and hashed visual/diff evidence. Pass `blind_packet` (100% of non-pass checks + seeded 10% random sample of `pass` checks, stripped of auditor verdicts and narratives) to a fresh-context independent reviewer subagent (`Model: "inherit"`) before closing any audit.
 
 ---
 

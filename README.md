@@ -16,6 +16,7 @@ Real software rarely fails on a single happy-path unit test. It fails when a rea
 - **Missed interaction surfaces:** Hidden sub-menus, conditional toolbars, modal sheets, mobile touch targets (`< 44pt/px`), and keyboard-occluded inputs never get clicked by ad-hoc smoke checks.
 - **Combinatorial toggle/button bugs:** Toggle `A` works alone and Toggle `B` works alone, yet `A=ON + B=ON` corrupts the layout, leaves `A`'s side-effects behind when turned back `OFF`, or fails to disable a mutually exclusive option (e.g., `Transparent Background` enabled while `JPEG` is selected).
 - **Silent file-export lies:** The in-app preview looks right and the UI shows a green "Exported!" banner, while the actual saved/downloaded file is 0 bytes, has the wrong magic bytes (e.g., JPEG saved as `.png`), loses its alpha transparency channel, ignores active UI filters, or is byte-for-byte identical whether a toggle is `ON` or `OFF`.
+- **Missing independent visual ground truth:** Even when an export succeeds and looks plausible, how do you know the rendered colors, layout, typography, or geometry actually match what an authoritative reference engine, design mockup, or mathematical spec says it *should* look like?
 - **Hindsight rationalization & skipped checks:** Without committing expected outcomes *before* clicking and mechanically verifying execution completeness, automated audits quietly rationalize broken behavior or skip half the test plan.
 
 **`real-user-audit`** solves this across **macOS Desktop**, **Web (desktop & mobile touch)**, and **iOS/iPadOS Simulator Touch** using a single 6-phase protocol and zero third-party packages.
@@ -30,6 +31,15 @@ Real software rarely fails on a single happy-path unit test. It fails when a rea
             of every window, route, tab, menu, sheet, popover, and modal.
             -> Run `audit-inventory-coverage` against live AX/DOM/XCUI trees & macOS
                `menu --list` dumps (exits non-zero if any visible control was missed).
+                │
+                ▼
+  Phase 0.5 · Reference Visual Oracles (Research -> User Alignment -> Golden Generation)
+            Run read-only `discover-oracles` + research 2-4 independent candidate ways to
+            generate ground-truth visual outputs across 5 app-agnostic strategies
+            (independent desktop app, CLI renderer, design/spec artifact, procedural math
+            generator, or metamorphic invariants). Present options to the user so they can
+            choose one, suggest their own tool/goldens, or skip — then lock SHA-256 goldens
+            in `reference-oracles.json`.
                 │
                 ▼
   Phase 1 · Model (Combinatorial Permutations + Pre-Execution Expected Outcomes)
@@ -62,6 +72,9 @@ Real software rarely fails on a single happy-path unit test. It fails when a rea
               non-uniformity pixel scan, JPEG dimensions, PDF page count & FlateDecode text,
               CSV headers/row predicates, JSON dotted keys, ZIP CRC, WAV audio/ffprobe media,
               plus differential `baseline vs. toggled` export proof
+            • Perceptual visual verification (`verify-visual` / `verify-metamorphic`):
+              exact CIEDE2000 (Delta-E 2000) + windowed 8x8 SSIM + ROI/ignore-box masking
+              + Display-P3->sRGB normalization + 3-up `REF | ACT | DIFF HEATMAP` PNG
             • Runtime signals: macOS `.ips`/kernel `memorystatus`/`launchd` crashes + RAM/swap
               circuit breaker; Web `console.error`/uncaught exceptions/HTTP 4xx-5xx/dialogs/CLS;
               iOS `JetsamEvent*.ips`/SpringBoard alerts/`<44pt`/keyboard occlusion
@@ -95,7 +108,8 @@ Every tool runs on standard system runtimes—zero `pip install`, zero `npm inst
 
 | Component | Runtime | Purpose |
 | :--- | :--- | :--- |
-| [`scripts/real_user_audit.py`](scripts/real_user_audit.py) | Python 3.11+ stdlib | Unified CLI (`preflight`, `validate-inventory`, `audit-inventory-coverage`, `generate-matrix`, `verify-export`, `diff-trees`, `analyze-wav`, `eval-memory`, `verify-ledger`, `verify-completeness`, `blind-sample`) |
+| [`scripts/real_user_audit.py`](scripts/real_user_audit.py) | Python 3.11+ stdlib | Unified CLI (`preflight`, `validate-inventory`, `audit-inventory-coverage`, `discover-oracles`, `register-oracle`, `verify-oracle-manifest`, `generate-matrix`, `verify-export`, `verify-visual`, `verify-metamorphic`, `diff-trees`, `analyze-wav`, `eval-memory`, `verify-ledger`, `verify-completeness`, `blind-sample`) |
+| [`scripts/visual_oracles.py`](scripts/visual_oracles.py) | Python 3.11+ stdlib (+ optional `sips`/`ffmpeg`) | Pure-Python PNG codec, exact CIEDE2000 & windowed SSIM, ROI & ignore-box masking, 3-up `REF \| ACT \| DIFF HEATMAP` PNG renderer, metamorphic visual relations, read-only local oracle discovery, and SHA-256 locked reference manifests |
 | [`scripts/interaction_matrix.py`](scripts/interaction_matrix.py) | Python 3.11+ stdlib | Inventory validator, automatic continuous-control boundary expansion, live-tree/menu completeness auditor, full-Cartesian & greedy `t=2`/`t=3` covering-array engine, sequence generator, and compositional display+export oracle resolver |
 | [`scripts/export_oracles.py`](scripts/export_oracles.py) | Python 3.11+ stdlib (+ optional `ffprobe`) | Magic-byte verifier, pure-Python PNG (`IHDR` + `zlib` scanline transparency/uniformity), JPEG SOF, PDF (`%PDF`/`%%EOF`/pages/`FlateDecode` text), CSV predicates, JSON dotted keys, ZIP CRC, WAV/media, and differential export comparison |
 | [`scripts/audit_core.py`](scripts/audit_core.py) | Python 3.11+ stdlib | 5-tier diagnosis taxonomy, SHA-256 hash-chained JSONL ledger, execution completeness gate, zero-rationale blind-review sampler, unified macOS/Web/iOS tree differ, WAV analyzer, memory guard, crash parser |
@@ -106,6 +120,7 @@ Every tool runs on standard system runtimes—zero `pip install`, zero `npm inst
 ### Platform Drivers & Playbooks
 - **Protocol Entrypoint:** [`SKILL.md`](SKILL.md)
 - **Interaction Discovery & Combinatorics:** [`references/INTERACTION-ANALYSIS-AND-COMBINATORICS.md`](references/INTERACTION-ANALYSIS-AND-COMBINATORICS.md)
+- **Reference Visual & Output Oracles:** [`references/REFERENCE-VISUAL-ORACLES.md`](references/REFERENCE-VISUAL-ORACLES.md)
 - **Export File Oracles:** [`references/EXPORT-FILE-ORACLES.md`](references/EXPORT-FILE-ORACLES.md)
 - **macOS Desktop:** [`references/PLATFORM-MACOS.md`](references/PLATFORM-MACOS.md)
 - **Web (Desktop & Mobile Touch):** [`references/PLATFORM-WEB.md`](references/PLATFORM-WEB.md)
@@ -162,6 +177,12 @@ python3 "$SKILL_DIR/scripts/real_user_audit.py" generate-matrix \
 python3 "$SKILL_DIR/scripts/real_user_audit.py" verify-export export-transparent.png \
   --expect-json '{"format":"png","width":1200,"height":800,"has_alpha":true,"expect_transparent_pixels":true,"expect_non_uniform":true}' \
   --compare-baseline export-opaque.png
+
+# 4b. Discover local reference tools & run perceptual visual comparison with 3-up diff heatmap
+python3 "$SKILL_DIR/scripts/real_user_audit.py" discover-oracles --workspace .
+python3 "$SKILL_DIR/scripts/real_user_audit.py" verify-visual \
+  --reference reference-oracles/expected.png --actual runs/actual.png \
+  --preset color_critical --ignore-box "0.82,0.02,0.16,0.06" --diff-out runs/diff-3up.png
 
 # 5. Enforce 100% execution completeness & ledger integrity before blind review
 python3 "$SKILL_DIR/scripts/real_user_audit.py" verify-completeness \

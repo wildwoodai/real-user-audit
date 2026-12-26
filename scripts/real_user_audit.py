@@ -30,6 +30,16 @@ from interaction_matrix import (  # noqa: E402
     render_matrix_markdown,
     validate_inventory,
 )
+from visual_oracles import (  # noqa: E402
+    VALID_METAMORPHIC_RELATIONS,
+    VALID_ORACLE_STRATEGIES,
+    VISUAL_PRESETS,
+    compare_visual_reference,
+    discover_local_oracles,
+    register_reference_oracle,
+    verify_metamorphic_visual,
+    verify_oracle_manifest,
+)
 
 
 def _run_preflight(platform: str, *, app: str | None = None, bundle_id: str | None = None) -> dict[str, Any]:
@@ -131,6 +141,67 @@ def _build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--matrix", required=True)
     p_comp.add_argument("--ledger", required=True)
     p_comp.add_argument("--skip-export-evidence-check", action="store_true")
+    p_comp.add_argument("--skip-visual-evidence-check", action="store_true")
+
+    p_disc = sub.add_parser(
+        "discover-oracles",
+        help="Read-only discovery of installed independent CLI renderers, workspace design assets, and desktop reference apps",
+    )
+    p_disc.add_argument("--workspace", default=None)
+    p_disc.add_argument("--no-scan-apps", action="store_true")
+
+    p_reg = sub.add_parser(
+        "register-oracle",
+        help="Lock an approved golden reference visual with SHA-256 digest & provenance into reference-oracles.json",
+    )
+    p_reg.add_argument("--manifest", required=True)
+    p_reg.add_argument("--id", required=True)
+    p_reg.add_argument("--capability", required=True)
+    p_reg.add_argument("--strategy", choices=list(VALID_ORACLE_STRATEGIES), required=True)
+    p_reg.add_argument("--provenance", required=True)
+    p_reg.add_argument("--file", default=None)
+    p_reg.add_argument("--preset", choices=list(VISUAL_PRESETS), default="ui_layout")
+    p_reg.add_argument("--roi", default=None)
+    p_reg.add_argument("--ignore-box", action="append", default=[])
+    p_reg.add_argument("--metamorphic-relation", choices=list(VALID_METAMORPHIC_RELATIONS), default=None)
+
+    p_vman = sub.add_parser("verify-oracle-manifest", help="Verify SHA-256 digests of registered reference visuals")
+    p_vman.add_argument("manifest")
+
+    p_vis = sub.add_parser(
+        "verify-visual",
+        help="Perceptually compare actual visual vs reference visual (CIEDE2000, SSIM, ROI/ignore masks, 3-up diff heatmap)",
+    )
+    p_vis.add_argument("--reference", required=True)
+    p_vis.add_argument("--actual", required=True)
+    p_vis.add_argument("--preset", choices=list(VISUAL_PRESETS), default="ui_layout")
+    p_vis.add_argument("--roi", default=None)
+    p_vis.add_argument("--ignore-box", action="append", default=[])
+    p_vis.add_argument("--max-mean-delta-e", type=float, default=None)
+    p_vis.add_argument("--max-p99-delta-e", type=float, default=None)
+    p_vis.add_argument("--min-ssim", type=float, default=None)
+    p_vis.add_argument("--max-pct-above-jnd", type=float, default=None)
+    p_vis.add_argument("--normalize-srgb", action="store_true")
+    p_vis.add_argument("--ref-frame-time-s", type=float, default=None)
+    p_vis.add_argument("--actual-frame-time-s", type=float, default=None)
+    p_vis.add_argument("--max-analysis-dim", type=int, default=512)
+    p_vis.add_argument("--allow-resize", action="store_true")
+    p_vis.add_argument("--diff-out", default=None)
+
+    p_meta = sub.add_parser(
+        "verify-metamorphic",
+        help="Verify metamorphic visual relation (identity, must_differ, luma_increase, luma_decrease) without external renderer",
+    )
+    p_meta.add_argument("--relation", choices=list(VALID_METAMORPHIC_RELATIONS), required=True)
+    p_meta.add_argument("--before", required=True)
+    p_meta.add_argument("--after", required=True)
+    p_meta.add_argument("--roi", default=None)
+    p_meta.add_argument("--ignore-box", action="append", default=[])
+    p_meta.add_argument("--min-delta-e", type=float, default=2.0)
+    p_meta.add_argument("--min-changed-pct", type=float, default=1.0)
+    p_meta.add_argument("--min-luma-shift", type=float, default=3.0)
+    p_meta.add_argument("--normalize-srgb", action="store_true")
+    p_meta.add_argument("--diff-out", default=None)
 
     p_blind = sub.add_parser("blind-sample", help="Build zero-rationale blind verification packet from ledger")
     p_blind.add_argument("ledger")
@@ -252,6 +323,70 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.matrix,
             args.ledger,
             require_export_evidence=not args.skip_export_evidence_check,
+            require_visual_evidence=not args.skip_visual_evidence_check,
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["passed"] else 1
+
+    if args.cmd == "discover-oracles":
+        res = discover_local_oracles(workspace=args.workspace, scan_apps=not args.no_scan_apps)
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0
+
+    if args.cmd == "register-oracle":
+        entry = register_reference_oracle(
+            args.manifest,
+            oracle_id=args.id,
+            capability=args.capability,
+            strategy=args.strategy,
+            provenance=args.provenance,
+            reference_file=args.file,
+            preset=args.preset,
+            roi=args.roi,
+            ignore_boxes=args.ignore_box,
+            metamorphic_relation=args.metamorphic_relation,
+        )
+        print(json.dumps(entry, indent=2, sort_keys=True))
+        return 0
+
+    if args.cmd == "verify-oracle-manifest":
+        res = verify_oracle_manifest(args.manifest)
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["valid"] else 1
+
+    if args.cmd == "verify-visual":
+        res = compare_visual_reference(
+            args.reference,
+            args.actual,
+            preset=args.preset,
+            roi=args.roi,
+            ignore_boxes=args.ignore_box,
+            max_mean_delta_e=args.max_mean_delta_e,
+            max_p99_delta_e=args.max_p99_delta_e,
+            min_ssim=args.min_ssim,
+            max_pct_above_jnd=args.max_pct_above_jnd,
+            normalize_srgb=args.normalize_srgb,
+            ref_frame_time_s=args.ref_frame_time_s,
+            actual_frame_time_s=args.actual_frame_time_s,
+            max_analysis_dim=args.max_analysis_dim,
+            allow_resize=args.allow_resize,
+            diff_out=args.diff_out,
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["passed"] else 1
+
+    if args.cmd == "verify-metamorphic":
+        res = verify_metamorphic_visual(
+            args.before,
+            args.after,
+            relation=args.relation,
+            roi=args.roi,
+            ignore_boxes=args.ignore_box,
+            min_delta_e=args.min_delta_e,
+            min_changed_pct=args.min_changed_pct,
+            min_luma_shift=args.min_luma_shift,
+            normalize_srgb=args.normalize_srgb,
+            diff_out=args.diff_out,
         )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res["passed"] else 1

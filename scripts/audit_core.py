@@ -797,6 +797,7 @@ _BLIND_SAFE_FIELDS = (
     "steps",
     "expected_display",
     "expected_export",
+    "expected_visual_oracle",
     "oracle_basis",
     "evidence_digests",
     "recorded_utc",
@@ -871,6 +872,7 @@ def verify_execution_completeness(
     ledger_path: str | Path,
     *,
     require_export_evidence: bool = True,
+    require_visual_evidence: bool = True,
 ) -> dict[str, Any]:
     """Mechanically verify that 100% of planned matrix cases were executed, verified, and chained in the ledger.
 
@@ -878,6 +880,7 @@ def verify_execution_completeness(
     - Ledger hash-chain or evidence SHA-256 integrity fails
     - Any planned `case_id` in `expected-outcomes-matrix.json` is missing from `audit-ledger.jsonl`
     - Any executed non-blocked export case lacks an `export_oracle` result or evidence digest
+    - Any executed non-blocked visual-oracle case lacks a `visual_oracle` result or evidence digest
     """
     m_path = Path(matrix_path)
     l_path = Path(ledger_path)
@@ -903,6 +906,7 @@ def verify_execution_completeness(
 
     missing_case_ids: list[str] = []
     export_cases_missing_evidence: list[str] = []
+    visual_cases_missing_evidence: list[str] = []
     status_counts: dict[str, int] = {}
     category_counts: dict[str, dict[str, int]] = {}
 
@@ -930,6 +934,13 @@ def verify_execution_completeness(
             if not (has_oracle and has_ev):
                 export_cases_missing_evidence.append(cid)
 
+        expects_visual = bool(pc.get("expected_visual_oracle"))
+        if require_visual_evidence and expects_visual and st != "blocked":
+            has_voracle = isinstance(latest.get("visual_oracle"), dict)
+            has_ev = bool(latest.get("evidence_digests"))
+            if not (has_voracle and has_ev):
+                visual_cases_missing_evidence.append(cid)
+
     total_planned = len(planned_cases)
     total_executed = total_planned - len(missing_case_ids)
     exec_pct = round(100.0 * total_executed / total_planned, 2) if total_planned else 100.0
@@ -938,6 +949,7 @@ def verify_execution_completeness(
         bool(integrity["valid"])
         and len(missing_case_ids) == 0
         and len(export_cases_missing_evidence) == 0
+        and len(visual_cases_missing_evidence) == 0
     )
     return {
         "passed": passed,
@@ -950,6 +962,7 @@ def verify_execution_completeness(
         "execution_coverage_pct": exec_pct,
         "missing_case_ids": missing_case_ids,
         "export_cases_missing_evidence": export_cases_missing_evidence,
+        "visual_cases_missing_evidence": visual_cases_missing_evidence,
         "status_counts": status_counts,
         "category_breakdown": category_counts,
     }
