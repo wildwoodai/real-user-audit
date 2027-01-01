@@ -4,6 +4,7 @@
 
 import AppKit
 import ApplicationServices
+import AVFoundation
 import CoreGraphics
 import CoreMedia
 import CoreText
@@ -2542,6 +2543,323 @@ func runHarvestCrashes(_ args: ParsedArgs) throws {
     try emitJSON(payload)
 }
 
+// MARK: - Subcommands 11-15: FP16 HDR/Burst Capture, Hover-Dwell, Display Modes & Native Media Probe
+
+@available(macOS 15.0, *)
+final class FP16FrameCollector: NSObject, SCStreamOutput, SCStreamDelegate {
+    let queue = DispatchQueue(label: "RealUserAudit.fp16capture")
+    let outDir: URL
+    let limit: Int
+    let pid: pid_t
+    let windowID: CGWindowID
+    let ownerID: String
+    let size: CGSize
+    let edr: CGFloat
+    let motionOnly: Bool
+    var count = 0
+    var savedFiles: [String] = []
+    var failure: Error?
+
+    init(outDir: URL, limit: Int, owner: SCRunningApplication, windowID: CGWindowID, size: CGSize, edr: CGFloat, motionOnly: Bool) {
+        self.outDir = outDir
+        self.limit = limit
+        self.pid = owner.processID
+        self.ownerID = owner.bundleIdentifier
+        self.windowID = windowID
+        self.size = size
+        self.edr = edr
+        self.motionOnly = motionOnly
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        queue.async { self.failure = error }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, count < limit, failure == nil,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let first = attachments.first,
+              let status = first[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+              let buffer = sample.imageBuffer else { return }
+        do {
+            let w = CVPixelBufferGetWidth(buffer)
+            let h = CVPixelBufferGetHeight(buffer)
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            let seconds = sample.presentationTimeStamp.seconds
+            guard w == Int(size.width), h == Int(size.height), stride >= w * 8, seconds.isFinite,
+                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_64RGBAHalf,
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess
+            else {
+                throw CLIError(.runtimeError, "Unexpected FP16 capture format or dimensions (\(w)x\(h))")
+            }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+                throw CLIError(.runtimeError, "Empty CVPixelBuffer base address")
+            }
+            var data = Data(capacity: w * h * 8)
+            for y in 0..<h {
+                data.append(base.advanced(by: stride * y).assumingMemoryBound(to: UInt8.self), count: w * 8)
+            }
+            let stem = String(format: "%06d", 100000 + count)
+            let rawURL = outDir.appendingPathComponent(stem).appendingPathExtension("rgba16f")
+            let metaURL = outDir.appendingPathComponent(stem).appendingPathExtension("json")
+            let meta: [String: Any] = [
+                "width": w,
+                "height": h,
+                "seconds": seconds,
+                "pid": Int(pid),
+                "windowID": Int(windowID),
+                "ownerBundleID": ownerID,
+                "format": "linear709",
+                "hdr": edr > 1.0,
+                "edr": Double(edr),
+                "requestedSpace": "extendedLinearSRGB",
+                "motionOnly": motionOnly,
+                "capture": "ScreenCaptureKit canonical HDR"
+            ]
+            try data.write(to: rawURL, options: .withoutOverwriting)
+            let metaBytes = try encodeJSON(meta, pretty: false)
+            try metaBytes.write(to: metaURL, options: .withoutOverwriting)
+            savedFiles.append(rawURL.path)
+            count += 1
+        } catch {
+            failure = error
+        }
+    }
+}
+
+@available(macOS 15.0, *)
+@MainActor
+func runCaptureFP16(_ args: ParsedArgs, motionOnly: Bool) async throws {
+    guard CGPreflightScreenCaptureAccess() else {
+        throw CLIError(.permissionDenied, "Screen Recording permission is not granted.")
+    }
+    guard let widInt = try args.int("window-id"), widInt > 0 else {
+        throw CLIError(.usageError, "Required: --window-id WID")
+    }
+    guard let outDirPath = args.string("out-dir") else {
+        throw CLIError(.usageError, "Required: --out-dir DIR")
+    }
+    let count = (try args.int("count")) ?? (motionOnly ? 120 : 1)
+    guard (1...900).contains(count) else {
+        throw CLIError(.usageError, "--count must be between 1 and 900")
+    }
+    let windowId = CGWindowID(widInt)
+    _ = NSApplication.shared
+
+    let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    guard let window = content.windows.first(where: { $0.windowID == windowId }),
+          let owner = window.owningApplication else {
+        throw CLIError(.runtimeError, "On-screen window \(widInt) not found in SCShareableContent")
+    }
+    let filter = SCContentFilter(desktopIndependentWindow: window)
+    let config = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
+    config.pixelFormat = kCVPixelFormatType_64RGBAHalf
+    config.colorSpaceName = CGColorSpace.extendedLinearSRGB
+    config.showsCursor = false
+    config.capturesAudio = false
+    config.ignoreShadowsSingleWindow = true
+    config.queueDepth = 5
+    config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
+    config.width = max(2, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))
+    config.height = max(2, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()))
+    if motionOnly && config.width > 768 {
+        config.height = max(2, Int((Double(config.height) * 384.0 / Double(config.width)).rounded()) * 2)
+        config.width = 768
+    }
+
+    let folder = URL(fileURLWithPath: outDirPath, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let stats = try FileManager.default.attributesOfFileSystem(forPath: folder.path)
+    if let free = stats[.systemFreeSize] as? NSNumber {
+        let needed = Int64(config.width) * Int64(config.height) * 8 * Int64(count) + 500_000_000
+        if free.int64Value < needed {
+            throw CLIError(.runtimeError, "Insufficient free scratch space for FP16 capture")
+        }
+    }
+
+    let screen = NSScreen.screens.first { s in
+        guard let num = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+        return CGDisplayBounds(num.uint32Value).intersects(window.frame)
+    }
+    let edr = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
+    let size = CGSize(width: config.width, height: config.height)
+    let collector = FP16FrameCollector(outDir: folder, limit: count, owner: owner, windowID: windowId, size: size, edr: edr, motionOnly: motionOnly)
+    let stream = SCStream(filter: filter, configuration: config, delegate: collector)
+    try stream.addStreamOutput(collector, type: .screen, sampleHandlerQueue: collector.queue)
+    try await stream.startCapture()
+    let deadline = ProcessInfo.processInfo.systemUptime + 60.0
+    while ProcessInfo.processInfo.systemUptime < deadline {
+        if collector.queue.sync(execute: { collector.count >= count || collector.failure != nil }) { break }
+        try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    try await stream.stopCapture()
+    let (captured, files, err) = collector.queue.sync { (collector.count, collector.savedFiles, collector.failure) }
+    if let err = err { throw err }
+    if captured != count {
+        throw CLIError(.runtimeError, "Incomplete FP16 capture: captured \(captured) of \(count) frames")
+    }
+    let endContent = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    let endWin = endContent.windows.first(where: { $0.windowID == windowId && $0.owningApplication?.processID == owner.processID })
+    let endEdr = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
+    let stable = (endWin?.frame == window.frame) && (endEdr == edr)
+    if !motionOnly && !stable {
+        throw CLIError(.runtimeError, "Window geometry or EDR headroom changed during capture; reacquire before color scoring")
+    }
+    try emitJSON([
+        "command": motionOnly ? "capture-burst" : "capture-hdr",
+        "timestamp_utc": iso8601UTC(),
+        "window_id": widInt,
+        "pid": Int(owner.processID),
+        "bundle_id": owner.bundleIdentifier,
+        "width": config.width,
+        "height": config.height,
+        "frame_count": captured,
+        "edr": Double(edr),
+        "hdr": edr > 1.0,
+        "motion_only": motionOnly,
+        "geometry_and_edr_stable": stable,
+        "out_dir": folder.path,
+        "files": files
+    ])
+}
+
+@MainActor
+func runHoverDwell(_ args: ParsedArgs) throws {
+    try requireAccessibility()
+    guard let x = try args.double("x"), let y = try args.double("y") else {
+        throw CLIError(.usageError, "Required: --x X --y Y [--duration-ms 1100] [--expect-pid PID]")
+    }
+    let durationMs = max(100, (try args.int("duration-ms")) ?? 1100)
+    let expPid = (try args.int("expect-pid")).map { Int32($0) }
+    let front = try verifyExpectedPid(expPid)
+    let pt = CGPoint(x: x, y: y)
+    guard let moveEvt = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) else {
+        throw CLIError(.runtimeError, "Failed to create CGEvent mouseMoved")
+    }
+    moveEvt.post(tap: .cghidEventTap)
+    usleep(useconds_t(durationMs * 1000))
+    try emitJSON([
+        "command": "hover-dwell",
+        "timestamp_utc": iso8601UTC(),
+        "x": x,
+        "y": y,
+        "duration_ms": durationMs,
+        "frontmost": front
+    ])
+}
+
+@MainActor
+func runDisplayModes(_ args: ParsedArgs) throws {
+    _ = NSApplication.shared
+    var displays: [[String: Any]] = []
+    for screen in NSScreen.screens {
+        guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
+        let did = num.uint32Value
+        let mode = CGDisplayCopyDisplayMode(did)
+        let bounds = CGDisplayBounds(did)
+        displays.append([
+            "display_id": Int(did),
+            "width": mode?.width ?? Int(bounds.width),
+            "height": mode?.height ?? Int(bounds.height),
+            "pixel_width": mode?.pixelWidth ?? Int(bounds.width * screen.backingScaleFactor),
+            "pixel_height": mode?.pixelHeight ?? Int(bounds.height * screen.backingScaleFactor),
+            "refresh_rate_hz": mode?.refreshRate ?? 0.0,
+            "backing_scale": Double(screen.backingScaleFactor),
+            "edr_headroom": Double(screen.maximumExtendedDynamicRangeColorComponentValue),
+            "edr_potential_headroom": Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue)
+        ])
+    }
+    try emitJSON([
+        "command": "display-modes",
+        "timestamp_utc": iso8601UTC(),
+        "display_count": displays.count,
+        "displays": displays
+    ])
+}
+
+func runProbeMedia(_ args: ParsedArgs) async throws {
+    guard let filePath = args.string("file") else {
+        throw CLIError(.usageError, "Required: --file PATH")
+    }
+    let url = URL(fileURLWithPath: filePath)
+    guard FileManager.default.fileExists(atPath: url.path) else {
+        throw CLIError(.runtimeError, "File not found: \(url.path)")
+    }
+    let ext = url.pathExtension.lowercased()
+    let videoExts: Set<String> = ["mov", "mp4", "m4v", "m4a", "avi", "ts", "m2ts"]
+    if videoExts.contains(ext) {
+        let asset = AVURLAsset(url: url)
+        let durTime = (try? await asset.load(.duration)) ?? CMTime.zero
+        let durationSec = CMTimeGetSeconds(durTime)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        do {
+            let img: CGImage
+            if #available(macOS 13.0, *) {
+                let res = try await gen.image(at: .zero)
+                img = res.image
+            } else {
+                var actualTime = CMTime.zero
+                img = try gen.copyCGImage(at: CMTime.zero, actualTime: &actualTime)
+            }
+            try emitJSON([
+                "command": "probe-media",
+                "framework": "AVFoundation",
+                "file": url.path,
+                "decodable": true,
+                "width": img.width,
+                "height": img.height,
+                "bits_per_component": img.bitsPerComponent,
+                "duration_s": durationSec.isFinite ? durationSec : 0.0
+            ])
+        } catch {
+            try emitJSON([
+                "command": "probe-media",
+                "framework": "AVFoundation",
+                "file": url.path,
+                "decodable": false,
+                "duration_s": durationSec.isFinite ? durationSec : 0.0,
+                "error": error.localizedDescription
+            ])
+        }
+        return
+    }
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+        try emitJSON([
+            "command": "probe-media",
+            "framework": "ImageIO",
+            "file": url.path,
+            "decodable": false,
+            "error": "CGImageSourceCreateWithURL returned nil"
+        ])
+        return
+    }
+    let uti = (CGImageSourceGetType(src) as String?) ?? ""
+    if let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+        try emitJSON([
+            "command": "probe-media",
+            "framework": "ImageIO",
+            "file": url.path,
+            "decodable": true,
+            "uti": uti,
+            "width": img.width,
+            "height": img.height,
+            "bits_per_component": img.bitsPerComponent,
+            "color_space": (img.colorSpace?.name as String?) ?? ""
+        ])
+    } else {
+        try emitJSON([
+            "command": "probe-media",
+            "framework": "ImageIO",
+            "file": url.path,
+            "decodable": false,
+            "uti": uti,
+            "error": "CGImageSourceCreateImageAtIndex failed to decode frame 0"
+        ])
+    }
+}
+
 // MARK: - Help & Entrypoint
 
 func emitHelp() throws {
@@ -2561,7 +2879,12 @@ func emitHelp() throws {
             "open-with --app PATH --file PATH [--reveal-finder]",
             "capture-audio --duration-s S --out WAV [--bundle-id PREFIX | --pid PID] [--sample-rate 48000]",
             "watchdog --process-prefix PREFIX [--pid PID] --interval-ms 1000 --warn-rss-gb 10 --stop-rss-gb 14 --stop-swap-gb 8 --out JSONL [--sentinel-out JSON] [--max-seconds 0]",
-            "harvest-crashes --since ISO8601 --process-prefix PREFIX [--pids 123,456] [--out JSON]"
+            "harvest-crashes --since ISO8601 --process-prefix PREFIX [--pids 123,456] [--out JSON]",
+            "capture-hdr --window-id WID --out-dir DIR [--count 1]",
+            "capture-burst --window-id WID --out-dir DIR [--count 120]",
+            "hover-dwell --x X --y Y [--duration-ms 1100] [--expect-pid PID]",
+            "display-modes",
+            "probe-media --file PATH"
         ],
         "exit_codes": [
             "0": "ok",
@@ -2623,6 +2946,24 @@ struct MacDesktopCU {
                 try runWatchdog(args)
             case "harvest-crashes":
                 try runHarvestCrashes(args)
+            case "capture-hdr":
+                if #available(macOS 15.0, *) {
+                    try await runCaptureFP16(args, motionOnly: false)
+                } else {
+                    throw CLIError(.runtimeError, "capture-hdr requires macOS 15.0+")
+                }
+            case "capture-burst":
+                if #available(macOS 15.0, *) {
+                    try await runCaptureFP16(args, motionOnly: true)
+                } else {
+                    throw CLIError(.runtimeError, "capture-burst requires macOS 15.0+")
+                }
+            case "hover-dwell":
+                try runHoverDwell(args)
+            case "display-modes":
+                try runDisplayModes(args)
+            case "probe-media":
+                try await runProbeMedia(args)
             default:
                 throw CLIError(.usageError, "Unknown subcommand: \(args.command)")
             }

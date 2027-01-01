@@ -43,7 +43,7 @@ ORACLE_BASES: tuple[str, ...] = (
     "Inferred",
 )
 
-PLATFORMS: tuple[str, ...] = ("macos", "web", "ios")
+PLATFORMS: tuple[str, ...] = ("macos", "windows", "web", "ios")
 
 GIB = 1024 ** 3
 

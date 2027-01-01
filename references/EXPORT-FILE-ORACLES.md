@@ -9,6 +9,7 @@ Many of the costliest real-world bugs hide inside file exports: the UI preview l
 | Platform | Pre-Export Baseline | Post-Export Capture |
 | :--- | :--- | :--- |
 | **macOS Desktop** | `export_oracles.snapshot_directory(out_dir)` before Save/Export | `export_oracles.diff_directory_snapshots(before, after)` on target output folder (or Desktop/Downloads) |
+| **Windows Desktop** | `export_oracles.snapshot_directory(out_dir)` before Save/Export | `export_oracles.diff_directory_snapshots(before, after)` on target output folder |
 | **Web** | `known = [f["filename"] for f in web.list_downloads()["files"]]` | `web.wait_download(known_files=known, timeout_ms=15000)` (waits until `.crdownload` finalizes) |
 | **iOS Simulator** | `before = ios.snapshot_app_exports(bundle_id)` (`simctl get_app_container ... data`) | `ios.detect_exported_files(before, bundle_id)` across `Documents/` & `tmp/` (plus inspect Share Sheet / `UIActivityViewController` if sharing) |
 
@@ -25,19 +26,22 @@ python3 ~/.gemini/config/skills/real-user-audit/scripts/real_user_audit.py verif
 ```
 
 ### Supported Assertion Keys (`--expect-json`)
-- **Universal:** `format` (`png`, `jpeg`, `gif`, `webp`, `heic`, `pdf`, `zip`, `mp4`, `mov`, `wav`, `svg`, `html`, `json`, `csv`, `text`), `min_bytes`, `allow_empty` (default `false`), `require_extension_match` (default `true`).
-- **PNG / JPEG / Media Dimensions:** `width`, `height`, `min_width`, `min_height`.
-- **PNG Transparency & Visual Sanity (pure-Python `IHDR` + `zlib` scanline decoder):**
+- **Universal:** `format` (`png`, `jpeg`, `exr`, `gif`, `webp`, `heic`, `pdf`, `zip`, `mp4`, `mov`, `mkv`, `webm`, `mxf`, `wav`, `svg`, `html`, `xml`, `json`, `csv`, `text`), `min_bytes`, `allow_empty` (default `false`), `require_extension_match` (default `true`).
+- **PNG / JPEG / Media Dimensions & Color Tags:** `width`, `height`, `min_width`, `min_height`, `bit_depth` (`8` or `16`), `cicp` (`{"color_primaries": 9, "transfer_characteristics": 16, "matrix_coefficients": 0, "video_full_range_flag": 1}`).
+- **PNG Transparency & Visual Sanity (pure-Python 8/16-bit `IHDR` + `zlib` scanline decoder):**
   - `has_alpha`: `true` / `false` (checks color type 4/6 or `tRNS`).
-  - `expect_transparent_pixels`: `true` proves actual pixels have `alpha < 255` (verifying a "Transparent Background" toggle truly exported transparency!); `false` proves opaque output.
+  - `expect_transparent_pixels`: `true` proves actual pixels have `alpha < max` (verifying a "Transparent Background" toggle truly exported transparency!); `false` proves opaque output.
   - `expect_non_uniform`: `true` catches solid blank/white/black failed renders!
+- **OpenEXR (`exr`):** pure-Python binary header validator verifying OpenEXR magic bytes and all **8 mandatory spec attributes** (`channels`, `compression`, `dataWindow`, `displayWindow`, `lineOrder`, `pixelAspectRatio`, `screenWindowCenter`, `screenWindowWidth`) — catches files that fail in Apple ImageIO / Preview.
+- **XML / FCPXML / SVG (`xml`, `svg`):** `xml.etree.ElementTree` structural parse + `root_tag` check + optional `xmllint --noout` validation.
 - **PDF:** `min_pages`, `page_count`, `required_substrings`, `forbidden_substrings` (scans raw + `FlateDecode` PDF streams + enforces `%PDF-` header and `%%EOF` trailer).
 - **CSV / TSV:** `required_columns`, `row_count`, `min_rows`, `max_rows`, `row_predicates` (e.g., `{"status": "active"}` proves every exported row honors the active UI filter toggle!), `required_substrings`, `forbidden_substrings`.
 - **JSON:** `required_keys` (supports dotted paths like `"meta.watermark"`), `key_equals` (e.g., `{"meta.watermark": true}`), `required_substrings`, `forbidden_substrings`.
-- **SVG / HTML / Text / Markdown / XML:** `required_substrings`, `forbidden_substrings`.
 - **ZIP / OOXML (`.docx`, `.xlsx`, `.pptx`):** automatic CRC check (`zipfile.testzip() == None`) + `required_members`.
 - **WAV Audio:** `expect_non_silent: true` + optional `--positive-control-wav` (uses RMS/peak dBFS comparison).
-- **MP4 / MOV / HEIC:** automatic `ffprobe` stream/codec/dimension/duration/color-transfer metadata when `ffprobe` is installed.
+- **Full-Sequence Media (`--full-decode`):** runs `ffprobe -count_frames` + packet-PTS cadence drift (`max_pts_drift_ms`), multi-stream counts (`video_stream_count`, `audio_stream_count`), color tags (`color_primaries`, `color_transfer`, `color_space`, `color_range`), AND full-sequence `ffmpeg` decode scanning for decoder errors, corrupted mid-sequence tiles, or all-gray/solid-color renders.
+- **OS-Native Receiving-App Compatibility (`--check-os-interop`):** probes exports with macOS `sips` / `ImageIO` / `AVFoundation` (`probe-media`) to confirm receiving OS apps can actually extract frames.
+- **Privacy & Path Redaction (`scan-redaction`):** scans exported bug reports, drafts, logs, or sidecars for unredacted `/Users/...`, `C:\Users\...`, `/Volumes/...`, emails, or API tokens.
 
 ---
 

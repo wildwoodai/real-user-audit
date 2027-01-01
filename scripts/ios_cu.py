@@ -780,3 +780,35 @@ class IosCU:
 
     def set_orientation(self, orientation: str) -> dict[str, Any]:
         return self.bridge_cmd("set_orientation", {"orientation": str(orientation)})
+
+    def audit_video_recording(
+        self,
+        video_path: str | Path,
+        *,
+        fps: float = 60.0,
+        expect_motion: bool = False,
+        contact_sheet_out: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Run unified v2.0 7-class temporal glitch & edge-strip audit on a simctl recordVideo file."""
+        from motion_oracle import scan_motion_source
+
+        return scan_motion_source(
+            video_path,
+            fps=fps,
+            expect_motion=expect_motion,
+            contact_sheet_out=contact_sheet_out,
+        )
+
+    def rapid_burst(self, action_fn: Any, *, count: int = 10, interval_s: float = 0.04) -> dict[str, Any]:
+        """Execute a real iOS touch action N times rapidly, recording delivered count and elapsed_seconds."""
+        started = time.monotonic()
+        delivered = 0
+        for _ in range(int(count)):
+            action_fn()
+            delivered += 1
+            if interval_s > 0:
+                time.sleep(interval_s)
+        return {
+            "delivered": delivered,
+            "elapsed_seconds": round(time.monotonic() - started, 4),
+        }

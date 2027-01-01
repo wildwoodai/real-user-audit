@@ -64,6 +64,21 @@ mac_desktop_cu watchdog --process-prefix SampleApp [--pid 1234] \
 # 10. Harvest .ips reports + kernel com.apple.xnu:memorystatus (Default+) + launchd abnormal exits
 mac_desktop_cu harvest-crashes --since 2026-12-25T17:00:00Z \
   --process-prefix SampleApp [--pids 1234,1235] [--out crashes.json]
+
+# 11. Fresh single-frame FP16 extended-linear-sRGB capture for HDR/SDR colorimetry (solves continuous-stream clamp)
+mac_desktop_cu capture-hdr --window-id 42 --out-dir ./hdr-cap --count 1
+
+# 12. Bounded 120 Hz motion burst (motionOnly=true; rejected by color comparators)
+mac_desktop_cu capture-burst --window-id 42 --out-dir ./burst-cap --count 120
+
+# 13. Stationary pointer tooltip dwell (>= 1000 ms) so OS/framework tooltips open
+mac_desktop_cu hover-dwell --x 640 --y 360 --duration-ms 1100 --expect-pid 1234
+
+# 14. Snapshot online display modes & EDR headroom (hardware modeset sentinel)
+mac_desktop_cu display-modes
+
+# 15. Native Apple ImageIO / AVFoundation decodability probe for exported images/EXR/movies
+mac_desktop_cu probe-media --file ./exports/out.exr
 ```
 
 ---

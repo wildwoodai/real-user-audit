@@ -370,3 +370,28 @@ class WebCU:
 
     def signals(self, *, clear: bool = False) -> dict[str, Any]:
         return self._post("signals", {"clear": bool(clear)})
+
+    def hover_dwell(
+        self,
+        *,
+        selector: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        dwell_ms: int = 1100,
+    ) -> dict[str, Any]:
+        """Stationary pointer dwell (>= 1000 ms) to trigger hover tooltips and verify zero occlusion bugs."""
+        return self.hover(selector=selector, x=x, y=y, dwell_ms=max(1000, int(dwell_ms)))
+
+    def rapid_burst(self, action_fn: Any, *, count: int = 10, interval_s: float = 0.03) -> dict[str, Any]:
+        """Execute a real user web action N times as fast as observable, returning delivered count & timing."""
+        started = time.monotonic()
+        delivered = 0
+        for _ in range(int(count)):
+            action_fn()
+            delivered += 1
+            if interval_s > 0:
+                time.sleep(interval_s)
+        return {
+            "delivered": delivered,
+            "elapsed_seconds": round(time.monotonic() - started, 4),
+        }

@@ -961,6 +961,7 @@ def generate_matrix(
     seed: int = 42,
     full_threshold: int | None = None,
     max_three_way: int = 64,
+    include_personas: bool = False,
 ) -> dict[str, Any]:
     """Build the complete pre-execution combinatorial expected-outcomes matrix.
 
@@ -1053,6 +1054,8 @@ def generate_matrix(
             "global_mode": "MODE",
             "conflict_guard": "GUARD",
             "sequence": "SEQ",
+            "persona_beginner": "BEG",
+            "persona_pro": "PRO",
         }.get(category, "CHK")
         case_id = f"{prefix}-{case_counter:03d}"
 
@@ -1476,6 +1479,101 @@ def generate_matrix(
                     title=f"Rapid double-trigger re-entrancy on {trig_id}",
                     dedup=False,
                 )
+
+    # 6. Dual-Persona Behavioral Suites (Impatient Beginner + Demanding Pro)
+    if include_personas and mode in ("standard", "exhaustive", "full"):
+        # 6a. Impatient Beginner: Cancel/Escape safety on pickers & export triggers
+        cancel_targets = [c for c in controls if c.get("kind") in ("file_picker", "export_trigger")][:6]
+        for ct in cancel_targets:
+            cid_t = str(ct["id"])
+            _add_case(
+                category="persona_beginner",
+                group_id=str(ct.get("group_id") or "beginner"),
+                combination={cid_t: "cancel_dialog"},
+                sequence_steps=[
+                    {"action": "trigger", "control_id": cid_t},
+                    {"action": "cancel_or_escape"},
+                    {"action": "assert_prior_workspace_and_buttons_intact"},
+                ],
+                title=f"Beginner cancel safety: open then cancel {cid_t}",
+                dedup=False,
+            )
+
+        # 6b. Impatient Beginner: Safe repeat idempotency on non-destructive action buttons
+        repeat_targets = [
+            c for c in controls
+            if c.get("kind") in ("button", "menu_item") and not c.get("destructive")
+        ][:4]
+        for rt in repeat_targets:
+            cid_r = str(rt["id"])
+            _add_case(
+                category="persona_beginner",
+                group_id=str(rt.get("group_id") or "beginner"),
+                combination={cid_r: "repeat_safe_action"},
+                sequence_steps=[
+                    {"action": "trigger", "control_id": cid_r},
+                    {"action": "trigger", "control_id": cid_r},
+                    {"action": "assert_idempotent_no_data_loss"},
+                ],
+                title=f"Beginner repeat idempotency: invoke {cid_r} twice",
+                dedup=False,
+            )
+
+        # 6c. Impatient Beginner: Scroll-over-dropdown/slider trap guard
+        scroll_traps = [c for c in controls if c.get("kind") in ("dropdown", "slider")][:3]
+        if scroll_traps:
+            st_ids = [str(c["id"]) for c in scroll_traps]
+            _add_case(
+                category="persona_beginner",
+                group_id=str(scroll_traps[0].get("group_id") or "beginner"),
+                combination={st_ids[0]: _control_default(scroll_traps[0])},
+                sequence_steps=[
+                    {"action": "hover_unfocused", "control_ids": st_ids},
+                    {"action": "scroll_wheel", "delta_y": -180},
+                    {"action": "assert_unfocused_controls_unchanged", "control_ids": st_ids},
+                ],
+                title=f"Beginner scroll-trap guard over {', '.join(st_ids)}",
+                dedup=False,
+            )
+
+        # 6d. Demanding Pro: Save -> Quit -> Cold Relaunch persistence for stateful controls
+        stateful = [c for c in controls if c.get("kind") in ("toggle", "checkbox", "dropdown", "slider", "segmented")]
+        if stateful:
+            pick = stateful[:3]
+            mutated = {}
+            for sc in pick:
+                dom = _control_domain(sc)
+                dval = _control_default(sc)
+                alt = next((v for v in dom if v != dval), dval)
+                mutated[str(sc["id"])] = alt
+            if is_valid_assignment(mutated, constraints):
+                _add_case(
+                    category="persona_pro",
+                    group_id=str(pick[0].get("group_id") or "pro"),
+                    combination=mutated,
+                    sequence_steps=[
+                        *[{"action": "set_control", "control_id": k, "value": v} for k, v in mutated.items()],
+                        {"action": "save_quit_and_cold_relaunch"},
+                        {"action": "assert_state_persisted", "expected_state": mutated},
+                    ],
+                    title="Pro persistence: mutate state -> save -> quit -> cold relaunch",
+                    dedup=False,
+                )
+
+        # 6e. Demanding Pro: Compact / narrow width & zoom geometry check
+        _add_case(
+            category="persona_pro",
+            group_id="layout_geometry",
+            combination={"window_geometry": "compact_and_zoom"},
+            sequence_steps=[
+                {"action": "resize_to_minimum_width"},
+                {"action": "assert_zero_clipped_controls_or_toasts"},
+                {"action": "toggle_zoom_and_fullscreen"},
+                {"action": "assert_no_crash_and_bounds_restored"},
+            ],
+            title="Pro window geometry: compact minimum width, zoom, and fullscreen round-trip",
+            dedup=False,
+        )
 
     total_cases = len(cases)
     inferred_cases = sum(1 for c in cases if c.get("oracle_basis") == "Inferred")

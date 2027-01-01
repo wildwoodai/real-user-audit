@@ -1204,5 +1204,583 @@ class TestVisualOraclesAndDiscovery(unittest.TestCase):
             self.assertTrue(any("expected_visual_oracle" in bc for bc in blind["blind_packet"]["cases"]))
 
 
+class TestV2SourceHarvesterAndAxRetention(unittest.TestCase):
+    def test_harvest_multi_ecosystem_and_extensions_and_ax_retention(self) -> None:
+        import plistlib
+        import source_harvester as sh
+
+        with tempfile.TemporaryDirectory(prefix="rua-test-harv-") as tmp:
+            root = Path(tmp) / "sample-repo"
+            root.mkdir()
+            (root / "MainWindow.xaml").write_text(
+                '<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">'
+                '<StackPanel Name="ConvertWorkspace">'
+                '<Button Name="ExportBtn" Content="Export Movie" ToolTipService.ToolTip="Export now"/>'
+                '<Slider Name="ExposureSlider" Minimum="-4" Maximum="4" StepFrequency="0.05"/>'
+                '<CheckBox Name="ProtectHighlights" Content="Protect Highlights"/>'
+                '</StackPanel></Window>',
+                encoding="utf-8",
+            )
+            (root / "MainWindow.Tools.cs").write_text(
+                'public enum ColorTarget { Rec709, HdrPq }\n'
+                'var m = new MenuFlyoutItem { Text = "Reset Grade" };\n',
+                encoding="utf-8",
+            )
+            (root / "CinemaView.swift").write_text(
+                'enum ViewMode { case cinema, studio }\n'
+                'let item = NSMenuItem(title: "Zoom Window", action: nil, keyEquivalent: "")\n'
+                'Button("Toggle Scope") { }.keyboardShortcut("s", modifiers: .command)\n',
+                encoding="utf-8",
+            )
+            (root / "App.tsx").write_text(
+                'export function App() { return <div><button data-testid="save-btn">Save Report</button>'
+                '<input type="checkbox" aria-label="Include Audio" /></div>; }\n',
+                encoding="utf-8",
+            )
+
+            # Synthetic macOS .app with matching & mismatched .appex extension
+            app_bundle = Path(tmp) / "Sample.app"
+            (app_bundle / "Contents" / "PlugIns" / "PreviewExt.appex" / "Contents" / "MacOS").mkdir(parents=True)
+            with (app_bundle / "Contents" / "Info.plist").open("wb") as fh:
+                plistlib.dump(
+                    {
+                        "CFBundleIdentifier": "com.example.sample",
+                        "CFBundleShortVersionString": "2.0",
+                        "CFBundleVersion": "200",
+                    },
+                    fh,
+                )
+            exe = app_bundle / "Contents" / "PlugIns" / "PreviewExt.appex" / "Contents" / "MacOS" / "PreviewExt"
+            exe.write_bytes(b"#!/bin/sh\nexit 0\n")
+            os.chmod(exe, 0o755)
+            with (app_bundle / "Contents" / "PlugIns" / "PreviewExt.appex" / "Contents" / "Info.plist").open("wb") as fh:
+                plistlib.dump(
+                    {
+                        "CFBundleIdentifier": "com.example.sample.preview",
+                        "CFBundleShortVersionString": "2.0",
+                        "CFBundleVersion": "200",
+                        "CFBundleExecutable": "PreviewExt",
+                        "NSExtension": {
+                            "NSExtensionPointIdentifier": "com.apple.quicklook.preview",
+                            "NSExtensionPrincipalClass": "PreviewVC",
+                            "NSExtensionAttributes": {"QLSupportedContentTypes": ["org.matroska.mkv", "org.smpte.mxf"]},
+                        },
+                    },
+                    fh,
+                )
+
+            ext_ok = sh.inspect_os_extensions(app_bundle)
+            self.assertTrue(ext_ok["valid"], ext_ok)
+            self.assertEqual(ext_ok["extension_count"], 1)
+
+            # Synthetic Windows AppxManifest.xml
+            appx = Path(tmp) / "AppxManifest.xml"
+            appx.write_text(
+                '<Package><Identity Name="SampleWin" Version="2.0.0.0"/>'
+                '<Extensions><Extension Category="windows.fileTypeAssociation"><FileType>.mkv</FileType></Extension>'
+                '<ThumbnailHandler Clsid="1234"/></Extensions></Package>',
+                encoding="utf-8",
+            )
+            win_ext = sh.inspect_os_extensions(appx)
+            self.assertTrue(win_ext["valid"])
+            self.assertIn(".mkv", win_ext["file_types"])
+
+            inv = sh.harvest_workspace(root, platform="macos", bundle_path=app_bundle, app_name="Sample")
+            self.assertGreaterEqual(len(inv["controls"]), 6)
+            self.assertTrue(im.validate_inventory(inv)["valid"])
+
+            # AX tree retention regression check (catches modal wiping controls)
+            before_tree = {
+                "nodes": [
+                    {"role": "AXButton", "label": "Play", "identifier": "play"},
+                    {"role": "AXButton", "label": "Pause", "identifier": "pause"},
+                    {"role": "AXSlider", "label": "Scrub", "identifier": "scrub"},
+                    {"role": "AXCheckBox", "label": "Mute", "identifier": "mute"},
+                ]
+            }
+            wiped_tree = {"nodes": [{"role": "AXButton", "label": "Close Settings", "identifier": "close"}]}
+            ret_ok = sh.check_ax_tree_retention(before_tree, before_tree)
+            ret_bad = sh.check_ax_tree_retention(before_tree, wiped_tree)
+            self.assertTrue(ret_ok["passed"])
+            self.assertFalse(ret_bad["passed"])
+            self.assertEqual(ret_bad["dropped_count"], 4)
+
+
+class TestV2CampaignEngineTrialsAndReports(unittest.TestCase):
+    def test_frozen_campaign_lifecycle_expiration_minimize_history_and_reports(self) -> None:
+        import campaign_engine as ce
+        import report_synthesizer as rs
+        import trials_engine as te
+
+        with tempfile.TemporaryDirectory(prefix="rua-test-camp-") as tmp:
+            base = Path(tmp)
+            run_a = base / "run-a"
+            ce.campaign_draft(
+                run_a,
+                platform="macos",
+                build="App 1.0 (aaa)",
+                environment="macOS 15",
+                mode="quick",
+                seed=777,
+                extra_cases=[
+                    ce.make_case("CTRL-A", 1, "Positive control", "Control passes"),
+                    ce.make_case("DEP-B", 1, "Dependent black check", "Requires CTRL-A", requires=["CTRL-A"]),
+                    ce.make_case(
+                        "RAND-001",
+                        4,
+                        "Seeded random walk",
+                        "State stays consistent",
+                        sequence=ce.generate_random_walk(ce.default_state_graph_from_inventory(), seed=777, length=8),
+                    ),
+                ],
+            )
+            seal = ce.campaign_freeze(run_a)
+            self.assertTrue(seal["expected_sha256"])
+
+            # Delta-debugging minimizer produces valid transition-preserving chunks
+            cases, _ = ce.campaign_state(run_a)
+            cands = ce.delta_debug_chunks(cases["RAND-001"]["sequence"])
+            self.assertGreaterEqual(len(cands), 1)
+            for cand in cands:
+                self.assertTrue(all(a["after"] == b["before"] for a, b in zip(cand, cand[1:])))
+
+            # Add signed extra control before activating
+            ce.campaign_extra(run_a, [ce.make_case("EXTRA-01", 2, "Click newly discovered menu", "Menu opens")])
+
+            ev_dir = run_a / "evidence"
+            ev_dir.mkdir(parents=True)
+            ev_file = ev_dir / "proof.txt"
+            ev_file.write_text("observed evidence bytes\n", encoding="utf-8")
+            # Superseded orphan diff PNG on disk to prove Visual-comparisons.html filters it out
+            (ev_dir / "old-superseded-diff.png").write_bytes(b"placeholder")
+
+            # Fail-closed checks: Pass without tested=true rejected
+            with self.assertRaises(ValueError):
+                ce.campaign_record(
+                    run_a,
+                    [{"ids": ["CTRL-A"], "status": "Pass", "steps": ["Run"], "actual": "ok", "evidence": "evidence/proof.txt"}],
+                )
+            # Fail-closed: DEP-B cannot Pass before positive control CTRL-A passes
+            with self.assertRaises(ValueError):
+                ce.campaign_record(
+                    run_a,
+                    [
+                        {
+                            "ids": ["DEP-B"],
+                            "status": "Pass",
+                            "tested": True,
+                            "supported": True,
+                            "steps": ["Run"],
+                            "actual": "ok",
+                            "evidence": "evidence/proof.txt",
+                        }
+                    ],
+                )
+
+            # Record CTRL-A Pass, then DEP-B Pass, then a crash Fail, and disposition all other non-REVIEW cases
+            ce.campaign_record(
+                run_a,
+                [
+                    {
+                        "ids": ["CTRL-A"],
+                        "status": "Pass",
+                        "tested": True,
+                        "supported": True,
+                        "steps": ["Open control"],
+                        "actual": "Control verified",
+                        "evidence": "evidence/proof.txt",
+                    }
+                ],
+            )
+            cases, _ = ce.campaign_state(run_a)
+            batch = []
+            for cid, c in cases.items():
+                if cid in ("CTRL-A", "REVIEW"):
+                    continue
+                if cid == "FAULT-04":
+                    batch.append(
+                        {
+                            "ids": [cid],
+                            "status": "Fail",
+                            "issue": "BUG-001",
+                            "title": "Silent wrong-take export on matched-mtime swap",
+                            "severity": "High",
+                            "confidence": "High",
+                            "diagnosis_basis": "Observed behavior",
+                            "start": "Take A queued",
+                            "steps": ["Swap B onto A path", "Export"],
+                            "actual": "Exported B silently",
+                            "impact": "Wrong delivery",
+                            "evidence": "evidence/proof.txt",
+                        }
+                    )
+                elif cid == "UX-layout-geometry":
+                    batch.append(
+                        {
+                            "ids": [cid],
+                            "status": "Fail",
+                            "issue": "BUG-CRASH",
+                            "title": "Crash on Window Zoom",
+                            "severity": "High",
+                            "confidence": "High",
+                            "diagnosis_basis": "System record",
+                            "crash": True,
+                            "attempts": ["Attempt 1 SIGABRT", "Attempt 2 SIGABRT"],
+                            "start": "Clip fitted",
+                            "steps": ["Window -> Zoom"],
+                            "actual": "Process aborted",
+                            "impact": "Crash",
+                            "evidence": "evidence/proof.txt",
+                        }
+                    )
+                elif cid == "REG-compare":
+                    batch.append({"ids": [cid], "status": "Blocked", "actual": "No prior baseline available"})
+                elif cid == "RAND-001":
+                    batch.append(
+                        {
+                            "ids": [cid],
+                            "status": "Pass",
+                            "tested": True,
+                            "supported": True,
+                            "delivered": len(c["sequence"]),
+                            "steps": ["Execute sequence"],
+                            "actual": "All transitions clean",
+                            "evidence": "evidence/proof.txt",
+                        }
+                    )
+                elif cid.startswith("FAST-"):
+                    batch.append(
+                        {
+                            "ids": [cid],
+                            "status": "Pass",
+                            "tested": True,
+                            "supported": True,
+                            "delivered": c["target_count"],
+                            "elapsed_seconds": 1.25,
+                            "steps": ["Run rapid burst"],
+                            "actual": "All burst inputs clean",
+                            "evidence": "evidence/proof.txt",
+                        }
+                    )
+                else:
+                    batch.append(
+                        {
+                            "ids": [cid],
+                            "status": "Pass",
+                            "tested": True,
+                            "supported": True,
+                            "steps": ["Execute check"],
+                            "actual": "Observed passing",
+                            "evidence": "evidence/proof.txt",
+                        }
+                    )
+            ce.campaign_record(run_a, batch)
+
+            # Submit independent Stage 11 REVIEW matching current sample revision
+            cases_now, entries_now = ce.campaign_state(run_a, checked=True)
+            sample = ce.compute_review_sample_for(cases_now, entries_now, 777)
+            ce.campaign_record(
+                run_a,
+                [
+                    {
+                        "ids": ["REVIEW"],
+                        "status": "Pass",
+                        "tested": True,
+                        "supported": True,
+                        "reviewer": "independent_checker",
+                        "revision": sample["revision"],
+                        "check_all": sample["check_all"],
+                        "check_passes": sample["check_passes"],
+                        "steps": ["Audit sampled raw evidence"],
+                        "actual": "Evidence reconciled",
+                        "evidence": "evidence/proof.txt",
+                    }
+                ],
+            )
+            rep = rs.synthesize_campaign_reports(run_a, out_dir=run_a / "closeout")
+            self.assertEqual(rep["recommendation"], "HOLD")
+            self.assertTrue(rep["review_passed"])
+            self.assertEqual(rep["incomplete_crash_replays"], ["BUG-CRASH"])
+            self.assertEqual(rep["visual_panels_superseded_excluded"], 1)
+            self.assertTrue((run_a / "closeout" / "Review.html").is_file())
+            self.assertTrue((run_a / "closeout" / "AUDIT-SUMMARY.md").is_file())
+            self.assertTrue((run_a / "closeout" / "FINDINGS.md").is_file())
+            self.assertTrue((run_a / "closeout" / "Coverage-exceptions.csv").is_file())
+
+            # Refusal to merge crash issue in review.json
+            (run_a / "review.json").write_text(
+                json.dumps({"BUG-CRASH": {"merge_into": "BUG-001", "reason": "bad merge"}}), encoding="utf-8"
+            )
+            with self.assertRaises(ValueError):
+                ce.apply_review_triage(run_a, entries_now)
+            (run_a / "review.json").unlink()
+
+            # Adding ANY extra case after REVIEW must automatically expire REVIEW to Inconclusive!
+            ce.campaign_extra(run_a, [ce.make_case("EXTRA-LATE", 2, "Late discovery", "Expires review")])
+            _, checked_after = ce.campaign_state(run_a, checked=True)
+            rev_rec = [e for e in checked_after if "REVIEW" in e["ids"]][-1]
+            self.assertEqual(rev_rec["status"], "Inconclusive")
+            self.assertIn("Review sample expired", rev_rec["actual"])
+
+            # Archive history & matched-seed paired run comparison
+            hist = base / "history.jsonl"
+            arch = te.archive_history(run_a, hist, ["BUG-001"])
+            self.assertEqual(arch["appended_records"], 1)
+
+            run_b = base / "run-b"
+            ce.campaign_draft(
+                run_b,
+                platform="macos",
+                build="App 1.1 (bbb)",
+                environment="macOS 15",
+                mode="quick",
+                retest_from=run_a,
+                history_path=hist,
+            )
+            ce.campaign_freeze(run_b)
+            ev_b = run_b / "evidence"
+            ev_b.mkdir()
+            (ev_b / "ok.txt").write_text("fixed\n", encoding="utf-8")
+            ce.campaign_record(
+                run_b,
+                [
+                    {
+                        "ids": ["FAULT-04", "REG-BUG-001"],
+                        "status": "Pass",
+                        "tested": True,
+                        "supported": True,
+                        "steps": ["Replay swap"],
+                        "actual": "App detected swap cleanly",
+                        "evidence": "evidence/ok.txt",
+                    }
+                ],
+            )
+            cmp_res = te.compare_runs(run_a, run_b)
+            self.assertTrue(cmp_res["seed_match"])
+            self.assertIn("FAULT-04", cmp_res["fixes"])
+
+            # Resource trend leak detector
+            flat_pts = [{"elapsed": i * 10.0, "rss": 100 * 1024**2, "cpu": 5.0, "handles": 50, "children": 0, "free_bytes": 10**9} for i in range(12)]
+            leak_pts = [{"elapsed": i * 10.0, "rss": (100 + i * 20) * 1024**2, "cpu": 5.0, "handles": 50 + i * 40, "children": 0, "free_bytes": 10**9} for i in range(12)]
+            self.assertTrue(te.compute_resource_trend(flat_pts)["passed"])
+            self.assertFalse(te.compute_resource_trend(leak_pts)["passed"])
+
+
+class TestV2MotionOracleAndHdrVisuals(unittest.TestCase):
+    def test_temporal_glitch_edge_strip_overlap_and_barcodes(self) -> None:
+        import motion_oracle as mo
+
+        w, h = 96, 54
+
+        def solid(r: int, g: int, b: int) -> bytes:
+            return bytes([r, g, b]) * (w * h)
+
+        def textured(seed_off: int) -> bytes:
+            buf = bytearray(w * h * 3)
+            for y in range(h):
+                for x in range(w):
+                    v = ((x * 13 + y * 29 + seed_off) % 180) + 40
+                    off = (y * w + x) * 3
+                    buf[off : off + 3] = bytes([v, (v + 30) % 255, (v + 60) % 255])
+            return bytes(buf)
+
+        # 1. BLACK_FLASH
+        scene = textured(10)
+        seq_bf = [(i / 60.0, solid(0, 0, 0) if i == 3 else scene, w, h) for i in range(8)]
+        r_bf = mo.analyze_frame_sequence(seq_bf)
+        self.assertFalse(r_bf["passed"])
+        self.assertIn("BLACK_FLASH", r_bf["anomaly_counts_by_kind"])
+
+        # 2. EDGE_STRIP_OVERLAP (dual-aspect ghosting: center changes to scene B while outer left/right retain scene A for 1 frame)
+        scene_a = textured(10)
+        scene_b = solid(220, 220, 220)
+        hybrid = bytearray(scene_a)
+        for y in range(h):
+            for x in range(int(w * 0.18), int(w * 0.82)):
+                off = (y * w + x) * 3
+                hybrid[off : off + 3] = b"\xdc\xdc\xdc"
+        seq_edge = [
+            (0 / 60.0, scene_a, w, h),
+            (1 / 60.0, scene_a, w, h),
+            (2 / 60.0, bytes(hybrid), w, h),  # dual-aspect overlap frame!
+            (3 / 60.0, scene_b, w, h),
+            (4 / 60.0, scene_b, w, h),
+        ]
+        r_edge = mo.analyze_frame_sequence(seq_edge)
+        self.assertFalse(r_edge["passed"])
+        self.assertIn("EDGE_STRIP_OVERLAP", r_edge["anomaly_counts_by_kind"])
+
+        # 3. Barcoded frame render + independent decode + Pause-at-Keypress drift detection
+        f0 = mo.render_barcoded_frame_rgb(100, 320, 180)
+        f1 = mo.render_barcoded_frame_rgb(101, 320, 180)
+        f2 = mo.render_barcoded_frame_rgb(102, 320, 180)
+        self.assertEqual(mo.decode_frame_barcode(f0, 320, 180), 100)
+        self.assertEqual(mo.decode_frame_barcode(f2, 320, 180), 102)
+
+        pause_ok = mo.analyze_frame_sequence(
+            [(0.0, f0, 320, 180), (0.016, f1, 320, 180), (0.032, f1, 320, 180)],
+            decode_barcodes=True,
+            keypress_time_s=0.016,
+            paused=True,
+        )
+        self.assertTrue(pause_ok["passed"])
+
+        pause_drift = mo.analyze_frame_sequence(
+            [(0.0, f0, 320, 180), (0.016, f1, 320, 180), (0.032, f2, 320, 180)],
+            decode_barcodes=True,
+            keypress_time_s=0.016,
+            paused=True,
+        )
+        self.assertFalse(pause_drift["passed"])
+        self.assertTrue(any(e["flag"] == "pause_keypress_drift" for e in pause_drift["barcode_events"]))
+
+    def test_hdr_pq_delta_e_itp_fp16_and_anti_false_pass_controls(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rua-test-hdr-") as tmp:
+            d = Path(tmp)
+            # Build patterned 32x32 FP16 linear709 capture + sidecar
+            w, h = 32, 32
+            floats = []
+            for y in range(h):
+                for x in range(w):
+                    v = 0.05 + 0.9 * (x / (w - 1)) * (0.4 + 0.6 * (y / (h - 1)))
+                    floats.extend([v, v * 0.9, v * 0.8, 1.0])
+            raw_bytes = struct.pack(f"<{w * h * 4}e", *floats)
+            ref_raw = d / "ref.rgba16f"
+            act_raw = d / "act.rgba16f"
+            ref_raw.write_bytes(raw_bytes)
+            act_raw.write_bytes(raw_bytes)
+            meta = {"width": w, "height": h, "seconds": 1.0, "format": "linear709", "motionOnly": False}
+            ref_raw.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
+            act_raw.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
+
+            res_ok = vo.compare_hdr_or_linear_visual(ref_raw, act_raw, target="pq", white_nits=203.0)
+            self.assertTrue(res_ok["passed"], res_ok)
+            self.assertEqual(res_ok["unit"], "ΔEITP")
+            self.assertAlmostEqual(res_ok["metrics"]["mean"], 0.0, places=3)
+
+            # motionOnly=True must be rejected for color scoring
+            bad_meta = dict(meta, motionOnly=True)
+            act_raw.with_suffix(".json").write_text(json.dumps(bad_meta), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vo.decode_rgba16f_float(act_raw)
+
+            # Black control catches lifted black pixel (> 0.1 nit)
+            blk_ref = d / "blk_ref.rgba16f"
+            blk_bad = d / "blk_bad.rgba16f"
+            blk_ref.write_bytes(struct.pack(f"<{w * h * 4}e", *([0.0, 0.0, 0.0, 1.0] * (w * h))))
+            lifted = [0.0, 0.0, 0.0, 1.0] * (w * h)
+            lifted[0:3] = [0.05, 0.05, 0.05]  # 5 nits bright stale pixel!
+            blk_bad.write_bytes(struct.pack(f"<{w * h * 4}e", *lifted))
+            blk_ref.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
+            blk_bad.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
+            r_blk = vo.compare_hdr_or_linear_visual(blk_ref, blk_bad, target="pq", white_nits=100.0, black_control=True)
+            self.assertFalse(r_blk["passed"])
+
+
+class TestV2ExportsFaultDrillsAndWinCU(unittest.TestCase):
+    def test_exr_xml_redaction_swap_gauntlet_and_win_cu(self) -> None:
+        import fault_drills as fd
+        import win_cu as wc
+
+        with tempfile.TemporaryDirectory(prefix="rua-test-v2exp-") as tmp:
+            d = Path(tmp)
+
+            def _make_exr(include_all: bool) -> bytes:
+                out = bytearray(b"\x76\x2f\x31\x01" + struct.pack("<I", 2))
+                attrs = [
+                    ("channels", "chlist", b"R\x00" + struct.pack("<iB3xii", 1, 0, 1, 1) + b"\x00"),
+                    ("compression", "compression", b"\x00"),
+                    ("dataWindow", "box2i", struct.pack("<iiii", 0, 0, 15, 15)),
+                    ("displayWindow", "box2i", struct.pack("<iiii", 0, 0, 15, 15)),
+                    ("lineOrder", "lineOrder", b"\x00"),
+                    ("pixelAspectRatio", "float", struct.pack("<f", 1.0)),
+                    ("screenWindowCenter", "v2f", struct.pack("<ff", 0.0, 0.0)),
+                ]
+                if include_all:
+                    attrs.append(("screenWindowWidth", "float", struct.pack("<f", 1.0)))
+                for name, atype, aval in attrs:
+                    out.extend(name.encode() + b"\x00" + atype.encode() + b"\x00" + struct.pack("<I", len(aval)) + aval)
+                out.append(0)  # end of header
+                return bytes(out)
+
+            good_exr = d / "good.exr"
+            bad_exr = d / "missing_sww.exr"
+            good_exr.write_bytes(_make_exr(True))
+            bad_exr.write_bytes(_make_exr(False))
+
+            r_exr_ok = eo.verify_export_expectations(good_exr, {"format": "exr"})
+            r_exr_bad = eo.verify_export_expectations(bad_exr, {"format": "exr"})
+            self.assertTrue(r_exr_ok["passed"], r_exr_ok)
+            self.assertFalse(r_exr_bad["passed"])
+            self.assertIn("screenWindowWidth", r_exr_bad["inspection"]["details"]["missing_required_attributes"])
+
+            # XML / FCPXML validator
+            good_xml = d / "markers.fcpxml"
+            bad_xml = d / "broken.fcpxml"
+            good_xml.write_text('<?xml version="1.0"?><fcpxml version="1.10"><resources/></fcpxml>', encoding="utf-8")
+            bad_xml.write_text('<?xml version="1.0"?><fcpxml version="1.10"><resources></fcpxml>', encoding="utf-8")
+            self.assertTrue(eo.verify_export_expectations(good_xml, {"format": "xml", "root_tag": "fcpxml"})["passed"])
+            self.assertFalse(eo.verify_export_expectations(bad_xml, {"format": "xml", "root_tag": "fcpxml"})["passed"])
+
+            # Redaction scanner
+            leak_txt = d / "feedback.txt"
+            clean_txt = d / "clean.txt"
+            leak_txt.write_text("Log path: /Users/alice/Projects/app.log and /Volumes/ExternalDrive/take.mov\n", encoding="utf-8")
+            clean_txt.write_text("Log path: <REDACTED_HOME>/app.log\n", encoding="utf-8")
+            r_leak = eo.scan_redaction(leak_txt)
+            self.assertFalse(r_leak["passed"])
+            self.assertGreaterEqual(r_leak["finding_count"], 2)
+            self.assertTrue(eo.scan_redaction(clean_txt)["passed"])
+
+            # Matched-size & matched-mtime same-path swap drill
+            fa = d / "take_a.bin"
+            fb = d / "take_b.bin"
+            fa.write_bytes(b"TAKE_A_CONTENT_12345")
+            fb.write_bytes(b"TAKE_B_LONGER_REPLACEMENT_DATA_987654321")
+            prep = fd.prepare_same_path_swap(d / "swap_scratch", fa, fb, match_size=True, match_mtime=True)
+            swapped = fd.execute_same_path_swap(prep["manifest_path"])
+            self.assertTrue(swapped["size_matched"])
+            self.assertTrue(swapped["mtime_matched"])
+            self.assertTrue(swapped["content_changed"])
+
+            # Path gauntlet & cleanup
+            gaunt = fd.prepare_path_gauntlet(d / "gauntlet_scratch", fa)
+            self.assertGreaterEqual(gaunt["fixtures"]["long_path_length"], 220)
+            self.assertTrue(Path(gaunt["fixtures"]["same_basename_a"]).is_file())
+            self.assertTrue(Path(gaunt["fixtures"]["same_basename_b"]).is_file())
+            cleaned = fd.cleanup_path_gauntlet(gaunt["manifest_path"])
+            self.assertTrue(cleaned["readonly_dir_restored"])
+
+            # Windows driver cross-platform parsers & guards
+            self.assertEqual(wc.resolve_vk_code("space"), 0x20)
+            norm_uia = wc.normalize_uia_tree([{"name": "Export", "automationId": "btnExport", "controlType": "ControlType.Button", "isEnabled": True, "rect": [0, 0, 100, 40]}])
+            self.assertEqual(norm_uia["nodes"][0]["identifier"], "btnExport")
+            filtered = wc.filter_windows_safely(
+                [
+                    {"process_name": "Code.exe", "title": "TargetApp - VSCode"},
+                    {"process_name": "TargetApp.exe", "title": "TargetApp"},
+                ],
+                title_contains="TargetApp",
+            )
+            self.assertEqual(len(filtered), 1)
+            self.assertEqual(filtered[0]["process_name"], "TargetApp.exe")
+            modals = wc.detect_suspicious_modals([{"process_name": "WerFault.exe", "title": "TargetApp has stopped working"}])
+            self.assertEqual(len(modals), 1)
+
+            # macOS native Swift probe-media & display-modes live smoke test
+            if sys.platform == "darwin":
+                import desktop_cu as dc
+
+                cu = dc.DesktopCU()
+                dm = cu.display_modes()
+                self.assertGreaterEqual(dm["display_count"], 1)
+                png_ok = d / "valid.png"
+                vo.write_png_rgba(png_ok, 16, 16, bytes([40, 120, 200, 255] * 256))
+                pr_ok = cu.probe_media(png_ok)
+                self.assertTrue(pr_ok["decodable"], pr_ok)
+                pr_bad = cu.probe_media(bad_exr)
+                self.assertFalse(pr_bad["decodable"], pr_bad)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

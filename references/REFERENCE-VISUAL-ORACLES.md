@@ -88,6 +88,13 @@ Naive byte-for-byte pixel equality breaks on minor anti-aliasing, font hinting, 
 | **`document_render`** | `2.5` | `10.0` | `0.95` | `8.0%` | PDF pages, SVG/vector renders, charts, print exports |
 | **`ui_layout`** | `3.5` | `15.0` | `0.92` | `12.0%` | Cross-engine Web/Mobile UI, Figma mockups, responsive layouts |
 | **`metamorphic_identity`** | `1.0` | `3.0` | `0.99` | `1.0%` | Round-trip reversibility (`A=ON → B=ON → A=OFF`), invariance |
+| **`hdr_pq`** *(v2.0)* | `3.0 ΔEITP` | `6.0 p95` | `corr ≥ 0.85` | `clip ≤ 0.1%` | HDR10 PQ / FP16 `.rgba16f` EDR color pipelines (ITU-R BT.2124 ICtCp) |
+
+### HDR PQ `ΔEITP`, FP16 `.rgba16f` & Anti-False-Pass Controls (v2.0)
+Pass `--preset hdr_pq` (or `.rgba16f` inputs / `--black-control` / `--gray-control` / `--dark-detail` / `--opposite-reference`) to `verify-visual`:
+- **16-bit PNG & FP16 `.rgba16f`:** Decodes 16-bit PNGs and IEEE-754 half-float `.rgba16f` linear captures directly without 8-bit quantization, rejecting `motionOnly: true` bursts for color scoring.
+- **Anti-Occlusion Correlation Gate:** Forces `Inconclusive` if structural log-luma correlation drops below `0.85` (wrong frame, crop error, or UI overlay covering the viewport).
+- **Black / Gray / Dark-Detail / Opposite-Target Controls:** `--black-control` rejects lifted blacks or stale bright objects `> 0.1` nits at full resolution; `--gray-control` rejects stale detail/tint `> 8%`; `--dark-detail` checks near-black relative brightness `<= 10%`; `--opposite-reference` detects SDR/HDR mislabeling when actual pixels sit `> 2x` closer to the opposite target.
 
 All preset thresholds can be overridden per check (`--max-mean-delta-e`, `--max-p99-delta-e`, `--min-ssim`, `--max-pct-above-jnd`).
 

@@ -60,6 +60,16 @@ VISUAL_PRESETS: dict[str, dict[str, float]] = {
         "min_ssim": 0.99,
         "max_pct_above_jnd": 1.0,
     },
+    "hdr_pq": {
+        "max_mean_delta_e": 3.0,
+        "max_p95_delta_e": 6.0,
+        "max_p99_delta_e": 10.0,
+        "max_midtone_pct": 3.0,
+        "max_clip_pct": 0.1,
+        "min_correlation": 0.85,
+        "min_ssim": 0.95,
+        "max_pct_above_jnd": 10.0,
+    },
 }
 
 VALID_ORACLE_STRATEGIES: tuple[str, ...] = (
@@ -1209,3 +1219,412 @@ def verify_oracle_manifest(manifest_path: str | Path) -> dict[str, Any]:
             elif sha256_file(p) != entry.get("reference_sha256"):
                 errors.append(f"Oracle {oid!r}: SHA-256 mismatch for {p}")
     return {"valid": not errors, "oracle_count": len(oracles), "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# v2.0 HDR PQ ΔEITP (ITU-R BT.2124 ICtCp), FP16 .rgba16f & Anti-False-Pass Controls
+# ---------------------------------------------------------------------------
+
+_M709_TO_XYZ = (
+    (0.412391, 0.357584, 0.180481),
+    (0.212639, 0.715169, 0.072192),
+    (0.019331, 0.119195, 0.950532),
+)
+_M2020_TO_XYZ = (
+    (0.636958, 0.144617, 0.168881),
+    (0.262700, 0.677998, 0.059302),
+    (0.000000, 0.028073, 1.060985),
+)
+_XYZ_TO_M2020 = (
+    (1.716651, -0.355671, -0.253366),
+    (-0.666684, 1.616481, 0.015769),
+    (0.017640, -0.042771, 0.942103),
+)
+_LMS_2020 = (
+    (1688.0 / 4096.0, 2146.0 / 4096.0, 262.0 / 4096.0),
+    (683.0 / 4096.0, 2951.0 / 4096.0, 462.0 / 4096.0),
+    (99.0 / 4096.0, 309.0 / 4096.0, 3688.0 / 4096.0),
+)
+_ITP_MAT = (
+    (2048.0 / 4096.0, 2048.0 / 4096.0, 0.0),
+    (3305.0 / 4096.0, -6806.5 / 4096.0, 3501.5 / 4096.0),
+    (17933.0 / 4096.0, -17390.0 / 4096.0, -543.0 / 4096.0),
+)
+_PQ_M1 = 2610.0 / 16384.0
+_PQ_M2 = 2523.0 / 32.0
+_PQ_C1 = 3424.0 / 4096.0
+_PQ_C2 = 2413.0 / 128.0
+_PQ_C3 = 2392.0 / 128.0
+
+
+def _mat3_vec(m: tuple[tuple[float, float, float], ...], v: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    )
+
+
+def pq_oetf(nits: float) -> float:
+    x = (max(0.0, nits) / 10000.0) ** _PQ_M1
+    return ((_PQ_C1 + _PQ_C2 * x) / (1.0 + _PQ_C3 * x)) ** _PQ_M2
+
+
+def pq_eotf(val: float) -> float:
+    v = max(0.0, min(1.0, val))
+    p = v ** (1.0 / _PQ_M2)
+    num = max(0.0, p - _PQ_C1)
+    den = max(1e-12, _PQ_C2 - _PQ_C3 * p)
+    return 10000.0 * ((num / den) ** (1.0 / _PQ_M1))
+
+
+def xyz_to_itp(xyz_nits: tuple[float, float, float]) -> tuple[float, float, float]:
+    r2020 = _mat3_vec(_XYZ_TO_M2020, xyz_nits)
+    lms = _mat3_vec(_LMS_2020, (max(0.0, r2020[0]), max(0.0, r2020[1]), max(0.0, r2020[2])))
+    lms_pq = (pq_oetf(lms[0]), pq_oetf(lms[1]), pq_oetf(lms[2]))
+    return _mat3_vec(_ITP_MAT, lms_pq)
+
+
+def xyz_to_lab_d65(xyz_nits: tuple[float, float, float]) -> tuple[float, float, float]:
+    x = (xyz_nits[0] / 100.0) / _D65_XN
+    y = (xyz_nits[1] / 100.0) / _D65_YN
+    z = (xyz_nits[2] / 100.0) / _D65_ZN
+    fx, fy, fz = _lab_f(x), _lab_f(y), _lab_f(z)
+    return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+
+
+def _decode_png_rgb_float(path: Path) -> tuple[int, int, list[tuple[float, float, float]], int]:
+    """Decode 8-bit or 16-bit PNG directly into normalized [0..1] RGB floats without 8-bit quantization."""
+    data = path.read_bytes()
+    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError(f"Not a PNG file: {path}")
+    pos = 8
+    w = h = bit_depth = color_type = interlace = 0
+    idat: list[bytes] = []
+    while pos + 12 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        cdata = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", cdata[:13])
+        elif ctype == b"IDAT":
+            idat.append(cdata)
+        elif ctype == b"IEND":
+            break
+    if interlace != 0 or bit_depth not in (8, 16) or color_type not in (0, 2, 4, 6):
+        # Fallback to standard 8-bit decoder for indexed/interlaced PNGs
+        dw, dh, rgba = decode_png_rgba(path)
+        pix = [(rgba[i * 4] / 255.0, rgba[i * 4 + 1] / 255.0, rgba[i * 4 + 2] / 255.0) for i in range(dw * dh)]
+        return dw, dh, pix, 8
+
+    ch_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    ch = ch_map[color_type]
+    bpc = bit_depth // 8
+    bpp = ch * bpc
+    stride = w * bpp
+    raw = zlib.decompress(b"".join(idat))
+    unfiltered = _unfilter_scanlines(raw, w, h, bpp, stride)
+    denom = 65535.0 if bit_depth == 16 else 255.0
+    pixels: list[tuple[float, float, float]] = []
+    if bit_depth == 16:
+        vals = struct.unpack(f">{w * h * ch}H", unfiltered)
+        for i in range(w * h):
+            base = i * ch
+            if ch in (1, 2):
+                v = vals[base] / denom
+                pixels.append((v, v, v))
+            else:
+                pixels.append((vals[base] / denom, vals[base + 1] / denom, vals[base + 2] / denom))
+    else:
+        for i in range(w * h):
+            base = i * ch
+            if ch in (1, 2):
+                v = unfiltered[base] / denom
+                pixels.append((v, v, v))
+            else:
+                pixels.append((unfiltered[base] / denom, unfiltered[base + 1] / denom, unfiltered[base + 2] / denom))
+    return w, h, pixels, bit_depth
+
+
+def decode_rgba16f_float(path: str | Path, *, allow_motion_only: bool = False) -> tuple[int, int, list[tuple[float, float, float]], dict[str, Any]]:
+    """Load an IEEE-754 float16 RGBA capture + sidecar JSON, rejecting motionOnly bursts for color scoring."""
+    raw_p = Path(path).expanduser().resolve()
+    meta_p = raw_p.with_suffix(".json")
+    if not meta_p.is_file():
+        raise FileNotFoundError(f"Missing sidecar JSON for FP16 capture: {meta_p}")
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    if meta.get("motionOnly") and not allow_motion_only:
+        raise ValueError("Refusing to score a motionOnly burst capture for colorimetry (use fresh single-frame capture-hdr)")
+    w, h = int(meta["width"]), int(meta["height"])
+    raw = raw_p.read_bytes()
+    expected = w * h * 8
+    if len(raw) < expected:
+        raise ValueError(f"Truncated .rgba16f buffer: got {len(raw)} < {expected}")
+    vals = struct.unpack(f"<{w * h * 4}e", raw[:expected])
+    pixels: list[tuple[float, float, float]] = []
+    for i in range(w * h):
+        r, g, b = vals[i * 4], vals[i * 4 + 1], vals[i * 4 + 2]
+        if not (math.isfinite(r) and math.isfinite(g) and math.isfinite(b)):
+            raise ValueError("Non-finite float16 sample in capture")
+        pixels.append((float(r), float(g), float(b)))
+    return w, h, pixels, meta
+
+
+def _encode_to_xyz_nits(
+    pixels: Sequence[tuple[float, float, float]],
+    encoding: str,
+    white_nits: float = 100.0,
+) -> list[tuple[float, float, float]]:
+    out: list[tuple[float, float, float]] = []
+    if encoding == "pq":
+        for r, g, b in pixels:
+            out.append(_mat3_vec(_M2020_TO_XYZ, (pq_eotf(r), pq_eotf(g), pq_eotf(b))))
+    elif encoding == "linear709":
+        if white_nits <= 0 or not math.isfinite(white_nits):
+            raise ValueError("linear709 requires positive finite white_nits calibration scale")
+        for r, g, b in pixels:
+            x, y, z = _mat3_vec(_M709_TO_XYZ, (r, g, b))
+            out.append((x * white_nits, y * white_nits, z * white_nits))
+    elif encoding == "gamma24":
+        for r, g, b in pixels:
+            x, y, z = _mat3_vec(_M709_TO_XYZ, (max(0.0, r) ** 2.4, max(0.0, g) ** 2.4, max(0.0, b) ** 2.4))
+            out.append((x * 100.0, y * 100.0, z * 100.0))
+    elif encoding == "srgb":
+        for r, g, b in pixels:
+            lr = r / 12.92 if r <= 0.04045 else ((r + 0.055) / 1.055) ** 2.4
+            lg = g / 12.92 if g <= 0.04045 else ((g + 0.055) / 1.055) ** 2.4
+            lb = b / 12.92 if b <= 0.04045 else ((b + 0.055) / 1.055) ** 2.4
+            x, y, z = _mat3_vec(_M709_TO_XYZ, (lr, lg, lb))
+            out.append((x * 100.0, y * 100.0, z * 100.0))
+    else:
+        raise ValueError(f"Unsupported signal encoding: {encoding!r}")
+    return out
+
+
+def _downsample_float_grid(
+    pixels: Sequence[tuple[float, float, float]],
+    w: int,
+    h: int,
+    max_dim: int,
+) -> tuple[int, int, list[tuple[float, float, float]]]:
+    if max_dim <= 0 or max(w, h) <= max_dim:
+        return w, h, list(pixels)
+    scale = max_dim / float(max(w, h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    out: list[tuple[float, float, float]] = []
+    for y in range(nh):
+        sy = min(h - 1, int((y + 0.5) * h / nh))
+        for x in range(nw):
+            sx = min(w - 1, int((x + 0.5) * w / nw))
+            out.append(pixels[sy * w + sx])
+    return nw, nh, out
+
+
+def compare_hdr_or_linear_visual(
+    reference_path: str | Path,
+    actual_path: str | Path,
+    *,
+    target: str = "pq",
+    ref_encoding: str | None = None,
+    actual_encoding: str | None = None,
+    white_nits: float = 100.0,
+    black_control: bool = False,
+    gray_control: bool = False,
+    dark_detail: bool = False,
+    opposite_reference: str | Path | None = None,
+    opposite_encoding: str | None = None,
+    min_correlation: float = 0.85,
+    max_analysis_dim: int = 160,
+) -> dict[str, Any]:
+    """Compare SDR (ΔE2000) or HDR PQ (ITU-R BT.2124 ΔEITP) references against PNG or FP16 .rgba16f captures.
+
+    Includes anti-false-pass correlation gating, black/gray/dark-detail controls, tonal zone breakdowns,
+    and opposite-target mislabeling detection (e.g. PQ passed off as SDR or vice versa).
+    """
+    if target not in ("709", "pq"):
+        raise ValueError("target must be '709' or 'pq'")
+
+    def _load(p: Path, enc_override: str | None) -> tuple[int, int, list[tuple[float, float, float]], str]:
+        if p.suffix.lower() == ".rgba16f":
+            w, h, pix, meta = decode_rgba16f_float(p)
+            return w, h, pix, enc_override or str(meta.get("format", "linear709"))
+        w, h, pix, _ = _decode_png_rgb_float(p)
+        default_enc = "pq" if target == "pq" else "srgb"
+        return w, h, pix, enc_override or default_enc
+
+    ref_p = Path(reference_path).expanduser().resolve()
+    act_p = Path(actual_path).expanduser().resolve()
+    rw, rh, ref_pix, ref_enc = _load(ref_p, ref_encoding)
+    aw, ah, act_pix, act_enc = _load(act_p, actual_encoding)
+
+    ref_xyz_full = _encode_to_xyz_nits(ref_pix, ref_enc, white_nits=white_nits)
+    act_xyz_full = _encode_to_xyz_nits(act_pix, act_enc, white_nits=white_nits)
+
+    # Full-resolution checks for black / gray controls before downsampling
+    black_max_excursion = None
+    gray_max_rel = None
+    if black_control:
+        if max(max(abs(c) for c in px) for px in ref_xyz_full) > 0.01:
+            raise ValueError("black_control requires an intentional black reference (<= 0.01 nits)")
+        black_max_excursion = max(max(abs(c) for c in px) for px in act_xyz_full)
+    elif gray_control:
+        ref0 = ref_xyz_full[0]
+        if ref0[1] < 1.0:
+            raise ValueError("gray_control requires a neutral gray reference with Y >= 1.0 nit")
+        gray_max_rel = max(
+            max(abs(px[0] - ref0[0]), abs(px[1] - ref0[1]), abs(px[2] - ref0[2])) / ref0[1]
+            for px in act_xyz_full
+        )
+
+    rw2, rh2, ref_xyz = _downsample_float_grid(ref_xyz_full, rw, rh, max_analysis_dim)
+    aw2, ah2, act_xyz = _downsample_float_grid(act_xyz_full, aw, ah, max_analysis_dim)
+    if (rw2, rh2) != (aw2, ah2):
+        # Resize actual grid to reference grid for metric computation
+        aw2, ah2, act_xyz = _downsample_float_grid(act_xyz_full, aw, ah, max(rw2, rh2))
+        if len(act_xyz) != len(ref_xyz):
+            # Nearest resample onto exact rw2 x rh2
+            resamp: list[tuple[float, float, float]] = []
+            for y in range(rh2):
+                sy = min(ah - 1, int((y + 0.5) * ah / rh2))
+                for x in range(rw2):
+                    sx = min(aw - 1, int((x + 0.5) * aw / rw2))
+                    resamp.append(act_xyz_full[sy * aw + sx])
+            act_xyz = resamp
+
+    peak = 1000.0 if target == "pq" else 100.0
+    diffs: list[float] = []
+    mid_errs: list[float] = []
+    clipped = 0
+    log_y_ref: list[float] = []
+    log_y_act: list[float] = []
+    zones: dict[str, list[float]] = {"shadow": [], "midtone": [], "highlights": []}
+
+    for r_xyz, a_xyz in zip(ref_xyz, act_xyz):
+        yr, ya = max(0.0, r_xyz[1]), max(0.0, a_xyz[1])
+        log_y_ref.append(math.log1p(yr))
+        log_y_act.append(math.log1p(ya))
+        if target == "pq":
+            i1, t1, p1 = xyz_to_itp(r_xyz)
+            i2, t2, p2 = xyz_to_itp(a_xyz)
+            d = 720.0 * math.sqrt((i1 - i2) ** 2 + (t1 - t2) ** 2 + (p1 - p2) ** 2)
+        else:
+            d = ciede2000(xyz_to_lab_d65(r_xyz), xyz_to_lab_d65(a_xyz))
+        diffs.append(d)
+        if 5.0 < yr < 70.0:
+            mid_errs.append(abs((ya - yr) / yr) * 100.0)
+            zones["midtone"].append(d)
+        elif yr <= 5.0:
+            zones["shadow"].append(d)
+        else:
+            zones["highlights"].append(d)
+        if (ya >= peak * 0.995 and yr < peak * 0.98) or (ya <= 0.003 and yr > 0.03):
+            clipped += 1
+
+    # Log-luma correlation gate (catches wrong frame / crop / UI overlay occlusion)
+    n = len(diffs)
+    mr = sum(log_y_ref) / n
+    ma = sum(log_y_act) / n
+    sr = math.sqrt(sum((v - mr) ** 2 for v in log_y_ref) / n)
+    sa = math.sqrt(sum((v - ma) ** 2 for v in log_y_act) / n)
+    if min(sr, sa) < (0.00001 if dark_detail else 0.001):
+        corr = 0.0
+    else:
+        corr = sum((a - mr) * (b - ma) for a, b in zip(log_y_ref, log_y_act)) / (n * sr * sa)
+
+    diffs_sorted = sorted(diffs)
+    mean_d = sum(diffs) / n
+    p95_d = diffs_sorted[min(n - 1, int(0.95 * (n - 1)))]
+    mid_pct = sorted(mid_errs)[len(mid_errs) // 2] if len(mid_errs) >= 16 else None
+    clip_pct = 100.0 * clipped / n
+
+    mean_lo, mean_hi = (3.0, 5.0) if target == "pq" else (1.5, 3.0)
+    p95_lo, p95_hi = (6.0, 10.0) if target == "pq" else (4.0, 6.0)
+
+    failures: list[str] = []
+    verdict = "Pass"
+    if mean_d > mean_hi:
+        verdict = "Fail"
+        failures.append(f"mean={mean_d:.3f} > {mean_hi}")
+    elif mean_d > mean_lo and verdict == "Pass":
+        verdict = "Review"
+    if p95_d > p95_hi:
+        verdict = "Fail"
+        failures.append(f"p95={p95_d:.3f} > {p95_hi}")
+    elif p95_d > p95_lo and verdict == "Pass":
+        verdict = "Review"
+    if mid_pct is not None and mid_pct > 5.0:
+        verdict = "Fail"
+        failures.append(f"midtone_pct={mid_pct:.2f}% > 5.0%")
+    if clip_pct > 0.5:
+        verdict = "Fail"
+        failures.append(f"clip_pct={clip_pct:.2f}% > 0.5%")
+
+    if black_control and black_max_excursion is not None:
+        if black_max_excursion > 0.1:
+            verdict = "Fail"
+            failures.append(f"black_control max_xyz_nits={black_max_excursion:.4f} > 0.1")
+        elif black_max_excursion > 0.02 and verdict == "Pass":
+            verdict = "Review"
+    elif gray_control and gray_max_rel is not None:
+        if gray_max_rel > 0.08:
+            verdict = "Fail"
+            failures.append(f"gray_control max_relative_excursion={gray_max_rel:.4f} > 0.08")
+        elif gray_max_rel > 0.04 and verdict == "Pass":
+            verdict = "Review"
+    elif corr < min_correlation:
+        verdict = "Inconclusive"
+        failures.append(f"low_structural_correlation={corr:.4f} < {min_correlation} (possible wrong frame or UI occlusion)")
+    elif dark_detail:
+        yr_mean = sum(px[1] for px in ref_xyz) / n
+        ya_mean = sum(px[1] for px in act_xyz) / n
+        rel_off = abs((ya_mean / max(1e-9, yr_mean)) - 1.0)
+        if rel_off > 0.10:
+            verdict = "Fail"
+            failures.append(f"dark_detail relative brightness offset={rel_off * 100:.2f}% > 10%")
+
+    # Opposite-target cross-check (catches PQ codes mislabeled as SDR or vice versa)
+    opposite_closer = False
+    if opposite_reference is not None and not black_control:
+        op_p = Path(opposite_reference).expanduser().resolve()
+        ow, oh, op_pix, op_enc = _load(op_p, opposite_encoding or ("srgb" if target == "pq" else "pq"))
+        op_xyz_full = _encode_to_xyz_nits(op_pix, op_enc, white_nits=white_nits)
+        _, _, op_xyz = _downsample_float_grid(op_xyz_full, ow, oh, max_analysis_dim)
+        if len(op_xyz) == len(act_xyz):
+            wanted_dist = math.sqrt(sum((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2 for a, b in zip(ref_xyz, act_xyz)))
+            wrong_dist = math.sqrt(sum((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2 for a, b in zip(op_xyz, act_xyz)))
+            opposite_closer = wrong_dist < 0.5 * wanted_dist
+            if opposite_closer:
+                failures.append("actual output is >2x closer to opposite target (possible SDR/HDR mislabeling)")
+                if verdict == "Pass":
+                    verdict = "Fail"
+
+    zone_stats = {
+        k: {"mean": round(sum(v) / len(v), 4), "samples": len(v)}
+        for k, v in zones.items()
+        if v
+    }
+    return {
+        "passed": verdict == "Pass",
+        "verdict": verdict,
+        "diagnosis_basis": "Observed behavior" if verdict == "Pass" else "Measured difference",
+        "target": target,
+        "unit": "ΔEITP" if target == "pq" else "ΔE2000",
+        "reference_path": str(ref_p),
+        "actual_path": str(act_p),
+        "reference_sha256": sha256_file(ref_p),
+        "actual_sha256": sha256_file(act_p),
+        "metrics": {
+            "mean": round(mean_d, 4),
+            "p95": round(p95_d, 4),
+            "midtone_pct": round(mid_pct, 3) if mid_pct is not None else None,
+            "clip_pct": round(clip_pct, 3),
+            "correlation": None if (black_control or gray_control) else round(corr, 5),
+            "black_max_xyz_nits": round(black_max_excursion, 5) if black_max_excursion is not None else None,
+            "gray_max_relative": round(gray_max_rel, 5) if gray_max_rel is not None else None,
+            "opposite_target_closer": opposite_closer,
+            "zones": zone_stats,
+        },
+        "failures": failures,
+    }

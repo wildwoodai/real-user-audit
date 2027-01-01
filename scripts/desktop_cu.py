@@ -581,6 +581,67 @@ class DesktopCU:
             args.extend(["--pid", str(int(pid))])
         return self._run_json("capture-audio", args, timeout_s=max(30.0, float(duration_s) + 20.0))
 
+    def capture_hdr(self, *, window_id: int, out_dir: str | Path, count: int = 1) -> dict[str, Any]:
+        """Fresh single-frame (or small N) FP16 extended-linear-sRGB capture for HDR/SDR colorimetry."""
+        return self._run_json(
+            "capture-hdr",
+            ["--window-id", str(int(window_id)), "--out-dir", str(out_dir), "--count", str(int(count))],
+            timeout_s=90.0,
+        )
+
+    def capture_burst(self, *, window_id: int, out_dir: str | Path, count: int = 120) -> dict[str, Any]:
+        """Bounded 120 Hz ScreenCaptureKit motion burst (motionOnly=true; rejected by color comparators)."""
+        return self._run_json(
+            "capture-burst",
+            ["--window-id", str(int(window_id)), "--out-dir", str(out_dir), "--count", str(int(count))],
+            timeout_s=120.0,
+        )
+
+    def hover_dwell(
+        self,
+        x: float,
+        y: float,
+        *,
+        duration_ms: int = 1100,
+        expect_pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Hold pointer stationary for >= 1000 ms so OS/framework tooltips actually open."""
+        args = ["--x", f"{float(x):.3f}", "--y", f"{float(y):.3f}", "--duration-ms", str(int(duration_ms))]
+        if expect_pid is not None:
+            args.extend(["--expect-pid", str(int(expect_pid))])
+        return self._run_json("hover-dwell", args, timeout_s=max(15.0, duration_ms / 1000.0 + 10.0))
+
+    def display_modes(self) -> dict[str, Any]:
+        """Snapshot online display modes and EDR headroom for hardware modeset monitoring."""
+        return self._run_json("display-modes", [])
+
+    def probe_media(self, file_path: str | Path) -> dict[str, Any]:
+        """Verify native Apple ImageIO / AVFoundation decodability of an exported image or video."""
+        return self._run_json("probe-media", ["--file", str(Path(file_path).expanduser().resolve())])
+
+    def monitor_modesets(self, duration_s: float = 2.0, *, interval_s: float = 0.05) -> dict[str, Any]:
+        """Poll online display modes over a window to detect unrequested refresh-rate blackouts."""
+        baseline = self.display_modes().get("displays") or []
+        sig = lambda ds: [(d.get("display_id"), d.get("width"), d.get("height"), d.get("refresh_rate_hz")) for d in ds]
+        base_sig = sig(baseline)
+        started = time.monotonic()
+        changes: list[dict[str, Any]] = []
+        samples = 1
+        while (time.monotonic() - started) < duration_s:
+            time.sleep(max(0.02, interval_s))
+            cur = self.display_modes().get("displays") or []
+            samples += 1
+            cur_sig = sig(cur)
+            if cur_sig != base_sig:
+                changes.append({"elapsed_s": round(time.monotonic() - started, 3), "displays": cur})
+                base_sig = cur_sig
+        return {
+            "samples": samples,
+            "display_modeset_count": len(changes),
+            "changes": changes,
+            "passed": len(changes) == 0,
+        }
+
     def build_watchdog_args(
         self,
         *,

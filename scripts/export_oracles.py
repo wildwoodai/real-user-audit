@@ -17,12 +17,16 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
 import shutil
 import struct
 import subprocess
+import sys
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -94,6 +98,7 @@ _EXT_TO_CANONICAL = {
     ".png": "png",
     ".jpg": "jpeg",
     ".jpeg": "jpeg",
+    ".exr": "exr",
     ".gif": "gif",
     ".webp": "webp",
     ".heic": "heic",
@@ -108,6 +113,9 @@ _EXT_TO_CANONICAL = {
     ".m4v": "mp4",
     ".m4a": "mp4",
     ".mov": "mov",
+    ".mkv": "mkv",
+    ".webm": "webm",
+    ".mxf": "mxf",
     ".wav": "wav",
     ".gz": "gzip",
     ".svg": "svg",
@@ -119,7 +127,9 @@ _EXT_TO_CANONICAL = {
     ".tsv": "csv",
     ".txt": "text",
     ".md": "text",
+    ".edl": "text",
     ".xml": "xml",
+    ".fcpxml": "xml",
     ".yaml": "text",
     ".yml": "text",
 }
@@ -142,6 +152,12 @@ def detect_file_format(path: str | Path) -> dict[str, Any]:
         detected = "empty"
     elif head.startswith(b"\x89PNG\r\n\x1a\n"):
         detected = "png"
+    elif head.startswith(b"\x76\x2f\x31\x01"):
+        detected = "exr"
+    elif head.startswith(b"\x1a\x45\xdf\xa3"):
+        detected = "webm" if b"webm" in head.lower() else "mkv"
+    elif head.startswith(b"\x06\x0e\x2b\x34"):
+        detected = "mxf"
     elif head.startswith(b"\xff\xd8\xff"):
         detected = "jpeg"
     elif head.startswith((b"GIF87a", b"GIF89a")):
@@ -266,6 +282,8 @@ def inspect_png(path: str | Path, *, sample_pixels: bool = True) -> dict[str, An
     idat_chunks: list[bytes] = []
     chunks_seen: list[str] = []
     text_meta: dict[str, str] = {}
+    cicp_values: dict[str, int] | None = None
+    icc_profile_name: str | None = None
     has_trns = False
 
     while pos + 12 <= len(data):
@@ -287,6 +305,16 @@ def inspect_png(path: str | Path, *, sample_pixels: bool = True) -> dict[str, An
             idat_chunks.append(cdata)
         elif ctype == "tRNS":
             has_trns = True
+        elif ctype == "cICP" and len(cdata) >= 4:
+            cp_p, trc, mat, rng = struct.unpack(">BBBB", cdata[:4])
+            cicp_values = {
+                "color_primaries": cp_p,
+                "transfer_characteristics": trc,
+                "matrix_coefficients": mat,
+                "video_full_range_flag": rng,
+            }
+        elif ctype == "iCCP" and b"\x00" in cdata:
+            icc_profile_name = cdata.split(b"\x00", 1)[0].decode("latin1", errors="ignore")
         elif ctype == "tEXt" and b"\x00" in cdata:
             k, v = cdata.split(b"\x00", 1)
             text_meta[k.decode("latin1", errors="ignore")] = v.decode("latin1", errors="ignore")
@@ -307,16 +335,18 @@ def inspect_png(path: str | Path, *, sample_pixels: bool = True) -> dict[str, An
         "has_alpha": has_alpha,
         "has_srgb_chunk": "sRGB" in chunks_seen,
         "has_icc_chunk": "iCCP" in chunks_seen,
+        "icc_profile_name": icc_profile_name,
         "has_cicp_chunk": "cICP" in chunks_seen,
+        "cicp": cicp_values,
         "text_metadata": text_meta,
     }
 
-    # Decode 8-bit non-interlaced RGB/RGBA/Grayscale/GrayAlpha pixels to verify transparency & non-blankness
+    # Decode 8-bit OR 16-bit non-interlaced RGB/RGBA/Grayscale/GrayAlpha pixels
     channels_map = {0: 1, 2: 3, 4: 2, 6: 4}
     total_px = ihdr["width"] * ihdr["height"]
     if (
         sample_pixels
-        and ihdr["bit_depth"] == 8
+        and ihdr["bit_depth"] in (8, 16)
         and ihdr["interlace"] == 0
         and color_type in channels_map
         and idat_chunks
@@ -325,25 +355,28 @@ def inspect_png(path: str | Path, *, sample_pixels: bool = True) -> dict[str, An
         try:
             raw = zlib.decompress(b"".join(idat_chunks))
             ch = channels_map[color_type]
-            pixels = _unfilter_png_scanlines(raw, ihdr["width"], ihdr["height"], ch)
+            bpc = ihdr["bit_depth"] // 8
+            bpp = ch * bpc
+            pixels = _unfilter_png_scanlines(raw, ihdr["width"], ihdr["height"], bpp)
             if pixels:
                 step_px = max(1, total_px // 20000)
                 sampled = 0
                 transparent_px = 0
                 semi_transparent_px = 0
-                first_px = pixels[:ch]
+                first_px = pixels[:bpp]
                 non_uniform = False
+                max_alpha = 65535 if bpc == 2 else 255
                 for px_idx in range(0, total_px, step_px):
-                    off = px_idx * ch
-                    px = pixels[off : off + ch]
+                    off = px_idx * bpp
+                    px = pixels[off : off + bpp]
                     sampled += 1
                     if px != first_px:
                         non_uniform = True
                     if ch in (2, 4):
-                        alpha = px[-1]
+                        alpha = struct.unpack(">H", px[-2:])[0] if bpc == 2 else px[-1]
                         if alpha == 0:
                             transparent_px += 1
-                        elif alpha < 255:
+                        elif alpha < max_alpha:
                             semi_transparent_px += 1
                 result["pixel_stats"] = {
                     "sampled_pixels": sampled,
@@ -480,7 +513,122 @@ def inspect_zip(path: str | Path) -> dict[str, Any]:
     }
 
 
-def inspect_media(path: str | Path, *, positive_control_wav: str | Path | None = None) -> dict[str, Any]:
+_EXR_REQUIRED_ATTRIBUTES: tuple[str, ...] = (
+    "channels",
+    "compression",
+    "dataWindow",
+    "displayWindow",
+    "lineOrder",
+    "pixelAspectRatio",
+    "screenWindowCenter",
+    "screenWindowWidth",
+)
+
+
+def inspect_exr(path: str | Path) -> dict[str, Any]:
+    """Pure-Python OpenEXR header validator checking magic bytes and all 8 spec-mandatory attributes."""
+    data = Path(path).read_bytes()
+    if len(data) < 12 or not data.startswith(b"\x76\x2f\x31\x01"):
+        raise ValueError(f"Not a valid OpenEXR file: {path}")
+    version_field = struct.unpack("<I", data[4:8])[0]
+    version = version_field & 0xFF
+    is_multipart = bool(version_field & 0x1000)
+    pos = 8
+    attributes: dict[str, str] = {}
+    width = height = None
+    header_terminated = False
+    max_scan = min(len(data), 1024 * 1024)
+    while pos < max_scan:
+        if data[pos] == 0:
+            header_terminated = True
+            break
+        nul1 = data.find(b"\x00", pos, max_scan)
+        if nul1 < 0:
+            break
+        name = data[pos:nul1].decode("latin1", errors="replace")
+        pos = nul1 + 1
+        nul2 = data.find(b"\x00", pos, max_scan)
+        if nul2 < 0 or nul2 + 5 > max_scan:
+            break
+        atype = data[pos:nul2].decode("latin1", errors="replace")
+        pos = nul2 + 1
+        asize = struct.unpack("<I", data[pos : pos + 4])[0]
+        pos += 4
+        if pos + asize > len(data):
+            break
+        aval = data[pos : pos + asize]
+        pos += asize
+        attributes[name] = atype
+        if name == "dataWindow" and atype == "box2i" and asize == 16:
+            xmin, ymin, xmax, ymax = struct.unpack("<iiii", aval)
+            width = xmax - xmin + 1
+            height = ymax - ymin + 1
+
+    missing_required = [attr for attr in _EXR_REQUIRED_ATTRIBUTES if attr not in attributes]
+    return {
+        "format": "exr",
+        "exr_version": version,
+        "multipart": is_multipart,
+        "header_terminated": header_terminated,
+        "width": width,
+        "height": height,
+        "attribute_names": sorted(attributes.keys()),
+        "missing_required_attributes": missing_required,
+        "spec_valid": header_terminated and len(missing_required) == 0,
+    }
+
+
+def inspect_xml(path: str | Path) -> dict[str, Any]:
+    """Validate XML / FCPXML / SVG structural well-formedness and optional xmllint check."""
+    p = Path(path)
+    raw = p.read_text(encoding="utf-8", errors="replace")
+    well_formed = False
+    root_tag = None
+    parse_error = None
+    child_count = 0
+    fcpxml_version = None
+    try:
+        root = ET.fromstring(raw)
+        well_formed = True
+        root_tag = root.tag.split("}")[-1]
+        child_count = len(list(root))
+        if root_tag == "fcpxml":
+            fcpxml_version = root.attrib.get("version")
+    except ET.ParseError as exc:
+        parse_error = str(exc)
+
+    xmllint_ok = None
+    xmllint_err = None
+    xmllint = shutil.which("xmllint")
+    if xmllint:
+        proc = subprocess.run(
+            [xmllint, "--noout", str(p)], capture_output=True, text=True, shell=False, check=False, timeout=15
+        )
+        xmllint_ok = proc.returncode == 0
+        if not xmllint_ok:
+            xmllint_err = proc.stderr.strip()[:400]
+
+    return {
+        "format": "svg" if p.suffix.lower() == ".svg" else "xml",
+        "well_formed": well_formed,
+        "root_tag": root_tag,
+        "child_count": child_count,
+        "fcpxml_version": fcpxml_version,
+        "parse_error": parse_error,
+        "xmllint_ok": xmllint_ok,
+        "xmllint_error": xmllint_err,
+        "char_count": len(raw),
+        "line_count": len(raw.splitlines()),
+        "_raw_text": raw,
+    }
+
+
+def inspect_media(
+    path: str | Path,
+    *,
+    positive_control_wav: str | Path | None = None,
+    full_decode: bool = False,
+) -> dict[str, Any]:
     fmt = detect_file_format(path)["detected_format"]
     if fmt == "wav":
         res = analyze_wav_audio(path, positive_control_wav=positive_control_wav)
@@ -489,13 +637,17 @@ def inspect_media(path: str | Path, *, positive_control_wav: str | Path | None =
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return {"format": fmt, "ffprobe_available": False}
+    probe_args = [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams"]
+    if full_decode:
+        probe_args.append("-count_frames")
+    probe_args.append(str(path))
     proc = subprocess.run(
-        [ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+        probe_args,
         capture_output=True,
         text=True,
         shell=False,
         check=False,
-        timeout=30,
+        timeout=90 if full_decode else 30,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
         return {"format": fmt, "ffprobe_available": True, "ffprobe_error": proc.stderr.strip()}
@@ -506,8 +658,10 @@ def inspect_media(path: str | Path, *, positive_control_wav: str | Path | None =
     fmt_info = probe.get("format") or {}
     out: dict[str, Any] = {
         "format": fmt,
+        "container_format_name": fmt_info.get("format_name"),
         "ffprobe_available": True,
         "duration_s": float(fmt_info.get("duration", 0.0) or 0.0),
+        "bit_rate": int(fmt_info.get("bit_rate", 0) or 0),
         "video_stream_count": len(vstreams),
         "audio_stream_count": len(astreams),
     }
@@ -516,14 +670,202 @@ def inspect_media(path: str | Path, *, positive_control_wav: str | Path | None =
         out["width"] = int(v0.get("width", 0) or 0)
         out["height"] = int(v0.get("height", 0) or 0)
         out["video_codec"] = v0.get("codec_name")
+        out["video_profile"] = v0.get("profile")
+        out["pix_fmt"] = v0.get("pix_fmt")
+        out["avg_frame_rate"] = v0.get("avg_frame_rate")
         out["color_transfer"] = v0.get("color_transfer")
         out["color_primaries"] = v0.get("color_primaries")
+        out["color_space"] = v0.get("color_space")
+        out["color_range"] = v0.get("color_range")
+        if v0.get("nb_read_frames") is not None:
+            out["decoded_video_frames"] = int(v0["nb_read_frames"])
     if astreams:
         out["audio_codec"] = astreams[0].get("codec_name")
+        if astreams[0].get("nb_read_frames") is not None:
+            out["decoded_audio_frames"] = int(astreams[0]["nb_read_frames"])
+
+    if full_decode and vstreams:
+        # Packet PTS cadence drift check
+        pproc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_packets",
+                "-show_entries",
+                "packet=pts_time,dts_time",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+            timeout=90,
+        )
+        if pproc.returncode == 0 and pproc.stdout.strip():
+            pkts = json.loads(pproc.stdout).get("packets") or []
+            pts_list = sorted(float(p["pts_time"]) for p in pkts if "pts_time" in p)
+            out["packet_count"] = len(pkts)
+            out["pts_count"] = len(pts_list)
+            avg_r = out.get("avg_frame_rate") or "0/0"
+            if len(pts_list) >= 2 and "/" in avg_r and not avg_r.endswith("/0"):
+                fps_f = float(Fraction(avg_r))
+                if fps_f > 0:
+                    drift_s = max(abs((pt - pts_list[0]) - idx / fps_f) for idx, pt in enumerate(pts_list))
+                    out["max_pts_drift_ms"] = round(drift_s * 1000.0, 4)
+
+        # Full-sequence decode check (catches mid-file tile errors & all-gray/solid-color renders!)
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            dproc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-map",
+                    "0:v:0",
+                    "-vf",
+                    "scale=32:18",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ],
+                capture_output=True,
+                shell=False,
+                check=False,
+                timeout=120,
+            )
+            stderr_txt = dproc.stderr.decode("utf-8", errors="replace").strip()
+            out["full_decode_exit_code"] = dproc.returncode
+            out["full_decode_errors"] = stderr_txt[:500] if stderr_txt else ""
+            raw_vid = dproc.stdout
+            fsize = 32 * 18 * 3
+            nframes = len(raw_vid) // fsize
+            uniform_frames = 0
+            for fi in range(nframes):
+                seg = raw_vid[fi * fsize : (fi + 1) * fsize]
+                p0 = seg[:3]
+                if all(abs(seg[k] - p0[k % 3]) <= 2 for k in range(0, fsize, 9)):
+                    uniform_frames += 1
+            out["full_decode_sampled_frames"] = nframes
+            out["full_decode_uniform_frames"] = uniform_frames
+            out["all_frames_uniform"] = nframes > 0 and uniform_frames == nframes
     return out
 
 
-def inspect_export_file(path: str | Path, *, positive_control_wav: str | Path | None = None) -> dict[str, Any]:
+def check_os_interop(path: str | Path) -> dict[str, Any]:
+    """Verify OS-native frameworks can actually decode the exported image or movie (catches EXR/MJPEG incompatibilities)."""
+    p = Path(path).expanduser().resolve()
+    fmt = detect_file_format(p)["detected_format"]
+    if sys.platform == "darwin":
+        if fmt in ("png", "jpeg", "exr", "heic", "webp", "gif"):
+            sips = shutil.which("sips")
+            if sips:
+                proc = subprocess.run(
+                    [sips, "-g", "pixelWidth", "-g", "pixelHeight", "-g", "format", str(p)],
+                    capture_output=True,
+                    text=True,
+                    shell=False,
+                    check=False,
+                    timeout=15,
+                )
+                out_txt = proc.stdout + "\n" + proc.stderr
+                ok = proc.returncode == 0 and "pixelWidth:" in out_txt and "<nil>" not in out_txt
+                return {
+                    "platform": "macos",
+                    "tool": "sips/ImageIO",
+                    "passed": ok,
+                    "detail": out_txt.strip()[:400],
+                }
+        if fmt in ("mp4", "mov"):
+            # Try mac_desktop_cu probe-media if compiled, else mdls/afinfo fallback
+            try:
+                from desktop_cu import DesktopCU
+
+                cu = DesktopCU()
+                res = cu.probe_media(p)
+                return {
+                    "platform": "macos",
+                    "tool": "ImageIO/AVFoundation",
+                    "passed": bool(res.get("decodable")),
+                    "detail": res,
+                }
+            except Exception as exc:
+                return {"platform": "macos", "tool": "AVFoundation", "passed": None, "detail": f"probe unavailable: {exc}"}
+    return {"platform": sys.platform, "tool": "none", "passed": None, "detail": f"No OS-native probe for {fmt} on {sys.platform}"}
+
+
+_REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("macos_user_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
+    ("macos_external_volume", re.compile(r"/Volumes/[^/\s\"']+")),
+    ("windows_user_path", re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"']+\\")),
+    ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("bearer_or_api_key", re.compile(r"\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")),
+)
+
+
+def scan_redaction(
+    target: str | Path,
+    *,
+    extra_patterns: Sequence[str] = (),
+    allow_substrings: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Scan exported feedback drafts, logs, or diagnostic previews for leaked user paths or private secrets."""
+    root = Path(target).expanduser().resolve()
+    files = [root] if root.is_file() else [p for p in root.rglob("*") if p.is_file()]
+    patterns = list(_REDACTION_PATTERNS) + [
+        (f"custom_{i}", re.compile(pat)) for i, pat in enumerate(extra_patterns, start=1)
+    ]
+    findings: list[dict[str, Any]] = []
+    scanned = 0
+    for f in files:
+        if f.stat().st_size > 10 * 1024 * 1024:
+            continue
+        try:
+            txt = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        scanned += 1
+        for line_no, line in enumerate(txt.splitlines(), start=1):
+            for kind, rx in patterns:
+                for m in rx.finditer(line):
+                    val = m.group(0)
+                    if any(allow in val for allow in allow_substrings):
+                        continue
+                    findings.append(
+                        {
+                            "file": str(f),
+                            "line": line_no,
+                            "kind": kind,
+                            "match": val,
+                        }
+                    )
+                    if len(findings) >= 100:
+                        break
+    return {
+        "passed": len(findings) == 0,
+        "diagnosis_basis": "Observed behavior" if not findings else "Measured difference",
+        "files_scanned": scanned,
+        "finding_count": len(findings),
+        "findings": findings,
+    }
+
+
+def inspect_export_file(
+    path: str | Path,
+    *,
+    positive_control_wav: str | Path | None = None,
+    full_decode: bool = False,
+) -> dict[str, Any]:
     """Run magic-byte detection plus deep format-appropriate inspection."""
     meta = detect_file_format(path)
     fmt = meta["detected_format"]
@@ -532,6 +874,8 @@ def inspect_export_file(path: str | Path, *, positive_control_wav: str | Path | 
         details = inspect_png(path)
     elif fmt == "jpeg":
         details = inspect_jpeg(path)
+    elif fmt == "exr":
+        details = inspect_exr(path)
     elif fmt == "pdf":
         details = inspect_pdf(path)
     elif fmt == "json":
@@ -540,9 +884,11 @@ def inspect_export_file(path: str | Path, *, positive_control_wav: str | Path | 
         details = inspect_csv(path)
     elif fmt == "zip":
         details = inspect_zip(path)
-    elif fmt in ("wav", "mp4", "mov", "heic"):
-        details = inspect_media(path, positive_control_wav=positive_control_wav)
-    elif fmt in ("text", "svg", "html", "xml"):
+    elif fmt in ("wav", "mp4", "mov", "mkv", "webm", "mxf", "heic"):
+        details = inspect_media(path, positive_control_wav=positive_control_wav, full_decode=full_decode)
+    elif fmt in ("xml", "svg"):
+        details = inspect_xml(path)
+    elif fmt in ("text", "html"):
         raw = Path(path).read_text(encoding="utf-8", errors="replace")
         details = {
             "format": fmt,
@@ -571,10 +917,12 @@ def verify_export_expectations(
     expectations: dict[str, Any] | None = None,
     *,
     positive_control_wav: str | Path | None = None,
+    full_decode: bool = False,
+    os_interop: bool = False,
 ) -> dict[str, Any]:
-    """Assert declared format, structural, transparency, row, key, text, and media expectations on an export."""
+    """Assert declared format, structural, transparency, header, media, interop & redaction expectations on an export."""
     exp = expectations or {}
-    inspected = inspect_export_file(path, positive_control_wav=positive_control_wav)
+    inspected = inspect_export_file(path, positive_control_wav=positive_control_wav, full_decode=full_decode)
     details = inspected.get("details") or {}
     failures: list[str] = []
     checks: list[dict[str, Any]] = []
@@ -686,6 +1034,52 @@ def verify_export_expectations(
     if details.get("format") == "wav" and exp.get("expect_non_silent"):
         _check("wav_non_silent", not bool(details.get("all_silent")), f"rms_dbfs={details.get('rms_dbfs')}")
 
+    # PNG bit-depth & cICP/iCCP assertions (catches 8-bit SDR written under HDR-PQ filename!)
+    if details.get("format") == "png":
+        if exp.get("bit_depth") is not None:
+            _check("png_bit_depth", details.get("bit_depth") == int(exp["bit_depth"]), f"got {details.get('bit_depth')}")
+        if exp.get("cicp") is not None:
+            got_cicp = details.get("cicp") or {}
+            for ck, cv in (exp["cicp"] or {}).items():
+                _check(f"png_cicp:{ck}", got_cicp.get(ck) == int(cv), f"expected {cv}, got {got_cicp.get(ck)}")
+
+    # OpenEXR mandatory spec-attribute validation (catches Apple ImageIO header rejections!)
+    if details.get("format") == "exr":
+        _check(
+            "exr_spec_valid",
+            bool(details.get("spec_valid")),
+            f"missing_required_attributes={details.get('missing_required_attributes')}",
+        )
+
+    # XML / FCPXML / SVG structural validation
+    if details.get("format") in ("xml", "svg"):
+        _check("xml_well_formed", bool(details.get("well_formed")), f"parse_error={details.get('parse_error')}")
+        if exp.get("root_tag") is not None:
+            _check("xml_root_tag", details.get("root_tag") == exp["root_tag"], f"got {details.get('root_tag')}")
+        if details.get("xmllint_ok") is False:
+            _check("xmllint", False, str(details.get("xmllint_error")))
+
+    # Full-sequence media validation (catches gray renders, tile errors, dropped streams, PTS drift)
+    if full_decode and details.get("ffprobe_available"):
+        _check("media_full_decode_ok", details.get("full_decode_exit_code", 0) == 0 and not details.get("full_decode_errors"), str(details.get("full_decode_errors") or "ok"))
+        if not exp.get("allow_uniform_video", False) and details.get("all_frames_uniform") is True:
+            _check("media_non_uniform_frames", False, f"all {details.get('full_decode_sampled_frames')} decoded frames are uniform/solid")
+        if exp.get("video_stream_count") is not None:
+            _check("video_stream_count", details.get("video_stream_count") == int(exp["video_stream_count"]), f"got {details.get('video_stream_count')}")
+        if exp.get("audio_stream_count") is not None:
+            _check("audio_stream_count", details.get("audio_stream_count") == int(exp["audio_stream_count"]), f"got {details.get('audio_stream_count')}")
+        if exp.get("max_pts_drift_ms") is not None and details.get("max_pts_drift_ms") is not None:
+            _check("pts_cadence_drift", float(details["max_pts_drift_ms"]) <= float(exp["max_pts_drift_ms"]), f"max_pts_drift_ms={details['max_pts_drift_ms']}")
+        for tag_k in ("color_primaries", "color_transfer", "color_space", "color_range"):
+            if exp.get(tag_k) is not None:
+                _check(f"media_{tag_k}", details.get(tag_k) == exp[tag_k], f"expected {exp[tag_k]}, got {details.get(tag_k)}")
+
+    interop_result = None
+    if os_interop:
+        interop_result = check_os_interop(path)
+        if interop_result.get("passed") is not None:
+            _check("os_native_interop", bool(interop_result["passed"]), str(interop_result.get("detail")))
+
     passed = len(failures) == 0
     return {
         "passed": passed,
@@ -695,6 +1089,7 @@ def verify_export_expectations(
         "detected_format": inspected["detected_format"],
         "checks": checks,
         "failures": failures,
+        **({"os_interop": interop_result} if interop_result is not None else {}),
         "inspection": _strip_private_keys(inspected),
     }
 
